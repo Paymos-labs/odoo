@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [1.2.4] - 2026-11-29
+
+- chore: rebuild canonical CMS package
+
 ## [1.2.3] - 2026-11-28
 
 - fix(odoo): refuse tolerance refunds early, review definitive refusals
