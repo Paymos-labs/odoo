@@ -298,18 +298,40 @@ class TestPaymosRefund(HttpCase):
         self.assertFalse(parent.child_transaction_ids)
         self.client.refunds.create.assert_not_called()
 
-    def test_definitive_refund_refusal_goes_to_review_at_once(self):
-        # CMSP-26: 400, 404, 409, 410 and 422 refuse the POST for good; it is not an unknown result.
+    def test_definitive_refund_refusal_goes_to_review_and_cancels_child(self):
+        # CMSP-26 + Bug #11: 400, 404, 409, 410, 422 and 503 refunds_not_enabled refuse for good
+        # and cancel the pending refund child transaction.
         _order, parent, attempt, _invoice = self._settled()
-        parent._refund()
+        child = parent._refund()
         operation = self._operation(attempt)
         self.client.refunds.create.side_effect = sdk._vendor().ConflictError(409, json.dumps({
-            "type": "about:blank", "title": "Paymos API request failed.", "status": 409, "code": "", "detail": "",
+            "type": "about:blank", "title": "Paymos API request failed.", "status": 409,
+            "code": "refund_not_eligible", "detail": "",
         }))
         refund.run_operation(operation)
-        self.assertEqual((operation.state, operation.review_reason), ("review", "refund_request_rejected"))
+        self.assertEqual((operation.state, operation.review_reason, child.state),
+                         ("review", "refund_not_eligible", "cancel"))
         refund.run_operation(operation)
         self.client.refunds.create.assert_called_once()
+
+    def test_cancelled_order_still_allows_refund_and_fast_transition_webhook(self):
+        order, parent, attempt, _invoice = self._settled()
+        order.action_cancel()
+        self.assertEqual(order.state, "cancel")
+
+        child = self._actor(parent)._refund(12.34)
+        operation = self._operation(attempt)
+        created = self._snapshot(operation, status="created")
+        completed = self._snapshot(operation, status="completed")
+        self.client.refunds.get.return_value = completed
+        self.client.refunds.list.return_value = {"items": [completed], "next_cursor": None}
+        # Stale/fast-transition withdrawal.created arrives after live refund already completed -> 200!
+        raw = self._raw("evt_fast_refund_created", "withdrawal.created", created)
+        self.assertEqual(self._webhook(raw).status_code, 200)
+        self._native_apply(child)
+        self.assertEqual((child.state, operation.state), ("done", "completed"))
+        self.assertTrue(child.is_post_processed)
+        self.assertEqual(child.payment_id.move_id.state, "posted")
 
     def test_overpayment_does_not_change_principal(self):
         order, parent, attempt, _invoice = self._settled("paid_over")
@@ -336,9 +358,33 @@ class TestPaymosRefund(HttpCase):
         self.assertEqual((order.state, parent.state, parent.payment_id, parent.invoice_ids),
                          ("sale", "done", original_payment, original_invoice))
         self.assertFalse(parent.child_transaction_ids)
+        self.assertFalse(self._actor(parent).paymos_has_overpayment)
+        self.assertEqual(self._actor(parent).paymos_attempt_disposition, "paid")
+        self.assertEqual(self._actor(parent).paymos_refund_state, "completed")
         self.client.refunds.create.assert_called_once_with(
             invoice_id=_INVOICE_ID, mode="overpayment", external_order_id=operation.external_order_id,
         )
+
+    def test_late_paid_over_enables_overpayment_refund_and_503_refunds_not_enabled_is_definitive(self):
+        _order, parent, attempt, invoice = self._settled("paid")
+        self.assertFalse(self._actor(parent).paymos_has_overpayment)
+        paid_over = invoice | {
+            "status": "paid_over",
+            "payment": invoice["payment"] | {"paid": "14.00"},
+        }
+        self.client.invoices.get.return_value = paid_over
+        self.assertEqual(self._webhook(self._raw("evt_late_overpay", "invoice.paid_over", paid_over)).status_code, 200)
+        self.assertTrue(self._actor(parent).paymos_has_overpayment)
+
+        self._actor(parent).action_paymos_refund_overpayment()
+        op = self._operation(attempt, "overpayment")
+        self.client.refunds.create.side_effect = sdk._vendor().UnavailableError(503, json.dumps({
+            "type": "about:blank", "title": "Paymos API request failed.", "status": 503,
+            "code": "refunds_not_enabled", "detail": "",
+        }))
+        refund.run_operation(op)
+        self.assertEqual((op.state, op.review_reason), ("review", "refunds_not_enabled"))
+        self.client.refunds.create.assert_called_once()
 
     def test_mismatched_asset_amount_and_destination_do_not_project(self):
         _order, parent, attempt, _invoice = self._settled()
@@ -366,17 +412,25 @@ class TestPaymosRefund(HttpCase):
         child = parent._refund()
         operation = self._operation(attempt)
         snapshot = self._snapshot(operation)
-        foreign = (
-            snapshot | {"project_id": "prj_foreignrefund"},
-            snapshot | {"invoice_id": "inv_foreignrefund"},
+        foreign_project = snapshot | {"project_id": "prj_foreignrefund"}
+        foreign_invoice = snapshot | {"invoice_id": "inv_foreignrefund"}
+        self.assertEqual(
+            self._webhook(self._raw("evt_foreign_refund_0", "withdrawal.completed", foreign_project)).status_code,
+            401,
         )
-        for index, wrong_scope in enumerate(foreign):
-            raw = self._raw(f"evt_foreign_refund_{index}", "withdrawal.completed", wrong_scope)
-            self.assertEqual(self._webhook(raw).status_code, 401)
+        # Shared-project unknown invoice: bad signature -> 401, valid HMAC -> 200 (ignored, no API calls).
+        raw_other_inv = self._raw("evt_foreign_refund_1", "withdrawal.completed", foreign_invoice)
+        self.assertEqual(
+            self.url_open(payment.WEBHOOK_URL, method="POST", data=raw_other_inv, allow_redirects=False, headers={
+                "Content-Type": "application/json", "X-Webhook-Signature": "t=1,v1=bad",
+            }).status_code,
+            401,
+        )
+        self.assertEqual(self._webhook(raw_other_inv).status_code, 200)
         self.client.refunds.get.assert_not_called()
 
         self.client.refunds.list.return_value = {"items": [snapshot], "next_cursor": None}
-        for index, wrong_scope in enumerate(foreign):
+        for index, wrong_scope in enumerate((foreign_project, foreign_invoice)):
             self.client.refunds.get.return_value = wrong_scope
             raw = self._raw(f"evt_foreign_reverse_{index}", "withdrawal.completed", snapshot)
             self.assertEqual(self._webhook(raw).status_code, 503)

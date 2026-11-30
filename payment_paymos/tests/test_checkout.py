@@ -53,7 +53,7 @@ class TestPaymosCheckout(HttpCase):
         self.env["ir.config_parameter"].sudo().set_str("web.base.url", _SOURCE)
         credentials = connect.Credentials(
             _PROJECT, "sandbox", "pk_test_checkout", "sk_test_checkout", "whsec_test_checkout",
-            (), None, False,
+            ("invoice_refunds_v1",), 1, False,
         )
         binding = {
             "provider_id": self.provider.id,
@@ -197,7 +197,7 @@ class TestPaymosCheckout(HttpCase):
             self.assertEqual(tx.state, "pending")
             self.assertEqual(order.state, "draft")
 
-    def test_repeated_native_checkout_reuses_original_and_refuses_changed_amount(self):
+    def test_repeated_native_checkout_reuses_original_and_supersedes_unsent_draft_on_edit(self):
         order = self._order()
         first = self._transaction(order)
         repeat = self._transaction(order)
@@ -208,13 +208,28 @@ class TestPaymosCheckout(HttpCase):
             self.assertEqual(repeat_form["attempt_id"], first_form["attempt_id"])
             self.assertEqual(repeat_form["access_token"], first_form["access_token"])
             self.assertEqual(repeat.state, "draft")
+            # Editing the cart before any Paymos invoice exists supersedes the draft attempt.
             order.order_line.price_unit = 15.00
             changed = self._transaction(order, amount=15.00)
-            with self.assertRaises(ValidationError):
-                self._render(changed)
+            changed_form = self._render(changed)
+            self.assertEqual(changed_form["tx_id"], str(changed.id))
+            self.assertNotEqual(changed_form["attempt_id"], first_form["attempt_id"])
+            self.assertEqual(first.state, "cancel")
+            first_attempt = self.env["paymos.attempt"].browse(int(first_form["attempt_id"]))
+            changed_attempt = self.env["paymos.attempt"].browse(int(changed_form["attempt_id"]))
+            self.assertEqual((first_attempt.disposition, changed_attempt.generation, changed_attempt.amount),
+                             ("cancelled", 2, "15.00"))
             self.assertEqual(self._start(first_form).status_code, 409)
-            self.assertEqual(self.env["paymos.attempt"].search_count([("sale_order_id", "=", order.id)]), 1)
+            self.assertEqual(self.env["paymos.attempt"].search_count([("sale_order_id", "=", order.id)]), 2)
             factory.assert_not_called()
+
+            # Once submitted (pending), changing the order amount is refused rather than superseded.
+            changed._paymos_mark_checkout_pending()
+            order.order_line.price_unit = 18.00
+            after_submit = self._transaction(order, amount=18.00)
+            with self.assertRaises(ValidationError):
+                self._render(after_submit)
+            self.assertEqual(self._start(changed_form).status_code, 409)
 
     def test_attempt_without_products_snapshot_resumes_amount_only(self):
         # CMSP-43: an attempt prepared by 20.0.1.0.0 has no products_json. After the update its
@@ -223,9 +238,10 @@ class TestPaymosCheckout(HttpCase):
         tx = self._transaction(order)
         invoices = Mock()
         with patch.object(sdk, "make_client", return_value=SimpleNamespace(invoices=invoices)):
-            form = self._render(tx)
+            with patch.object(payment, "_order_products_json", return_value=False):
+                form = self._render(tx)
             attempt = self.env["paymos.attempt"].browse(int(form["attempt_id"]))
-            attempt.write({"products_json": False})
+            self.assertFalse(attempt.products_json)
             self.assertEqual(self._render(tx)["attempt_id"], form["attempt_id"])
             invoices.create.return_value = self._invoice(attempt)
             response = self._start(form)
@@ -234,6 +250,29 @@ class TestPaymosCheckout(HttpCase):
             project_id=_PROJECT, amount="12.34", currency="EUR",
             external_order_id=attempt.external_order_id,
         )
+
+    def test_return_route_redirects_to_payment_status_and_definitive_400_keeps_draft(self):
+        ret = self.url_open(payment.RETURN_URL, allow_redirects=False)
+        self.assertEqual(ret.status_code, 303)
+        self.assertTrue(ret.headers["Location"].endswith("/payment/status"))
+        self.assertEqual(ret.headers["Cache-Control"], "no-store")
+        self.assertEqual(ret.headers["Referrer-Policy"], "no-referrer")
+
+        order = self._order()
+        tx = self._transaction(order)
+        form = self._render(tx)
+        fake_api_error = type("ApiError", (Exception,), {})
+        err = fake_api_error("validation_failed")
+        err.status = 400
+        err.code = "field_plain_text_required"
+        client = SimpleNamespace(request=Mock(side_effect=err), invoices=Mock())
+        with (
+            patch.object(sdk, "_vendor", return_value=SimpleNamespace(ApiError=fake_api_error, PaymosError=fake_api_error)),
+            patch.object(sdk, "make_client", return_value=client),
+        ):
+            response = self._start(form)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(tx.state, "draft")
 
     def test_start_requires_native_csrf_exact_token_and_same_session(self):
         order = self._order()
@@ -513,8 +552,9 @@ class TestPaymosCheckout(HttpCase):
             draft_attempt.write({"products_json": "[]"})
         draft_order.order_line[0].name = "Changed before first POST"
         repeat_draft = self._transaction(draft_order)
-        with self.assertRaises(ValidationError):
-            self._render(repeat_draft)
+        superseded_form = self._render(repeat_draft)
+        self.assertEqual(superseded_form["tx_id"], str(repeat_draft.id))
+        self.assertEqual((draft_attempt.disposition, draft_tx.state), ("cancelled", "cancel"))
         self.assertEqual(self._start(draft_form).status_code, 409)
 
         quoted = self.env["product.product"].create({

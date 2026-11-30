@@ -54,6 +54,13 @@ class PaymosController(http.Controller):
         response.headers["Referrer-Policy"] = "no-referrer"
         return response
 
+    @http.route(payment.RETURN_URL, type="http", auth="public", methods=["GET"], website=True, sitemap=False)
+    def paymos_return(self, **_kwargs):
+        response = request.redirect("/payment/status", code=303, local=True)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
     @http.route(
         payment.WEBHOOK_URL, type="http", auth="public", methods=["POST"], csrf=False,
         sitemap=False, max_content_length=payment.MAX_WEBHOOK_BYTES,
@@ -64,12 +71,22 @@ class PaymosController(http.Controller):
             return self._paymos_response(415, "")
         length = incoming.content_length
         if length is None:
-            return self._paymos_response(411, "")
-        if length > payment.MAX_WEBHOOK_BYTES:
-            return self._paymos_response(413, "")
-        raw = incoming.get_data(cache=False, as_text=False, parse_form_data=False)
-        if len(raw) != length:
-            return self._paymos_response(400, "")
+            chunks = bytearray()
+            limit = payment.MAX_WEBHOOK_BYTES + 1
+            while len(chunks) < limit:
+                chunk = incoming.stream.read(limit - len(chunks))
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+            raw = bytes(chunks)
+            if len(raw) > payment.MAX_WEBHOOK_BYTES:
+                return self._paymos_response(413, "")
+        else:
+            if length > payment.MAX_WEBHOOK_BYTES:
+                return self._paymos_response(413, "")
+            raw = incoming.get_data(cache=False, as_text=False, parse_form_data=False)
+            if len(raw) != length:
+                return self._paymos_response(400, "")
         signature = incoming.headers.get("X-Webhook-Signature", "")
         try:
             payment.handle_webhook(request.env, raw, signature)

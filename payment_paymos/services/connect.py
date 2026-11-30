@@ -263,6 +263,11 @@ def _approved_credentials(payload, source):
         credentials[environment] = _credential(values, environment, values["project_id"])
     if credentials["sandbox"].project_id != credentials["live"].project_id:
         raise ConnectError("binding_mismatch")
+    if any(
+        credential.refund_contract_version != 1 or "invoice_refunds_v1" not in credential.capabilities
+        for credential in credentials.values()
+    ):
+        raise ConnectError("invalid_credentials")
     return credentials
 
 

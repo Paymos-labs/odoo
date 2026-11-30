@@ -296,7 +296,10 @@ class TestPaymosWebhook(HttpCase):
         duplicate = b'{"event_id":"evt_shadow",' + raw[1:]
         self.assertEqual(self._post(duplicate).status_code, 400)
         self.assertEqual(self._post(b"x" * (payment.MAX_WEBHOOK_BYTES + 1)).status_code, 413)
-        self.assertEqual(self._post(iter((raw,)), signature=self._signature(raw)).status_code, 411)
+        self.assertEqual(
+            self._post(iter((b"x" * (payment.MAX_WEBHOOK_BYTES + 1),)), signature=self._signature(raw)).status_code,
+            413,
+        )
         mismatch = invoice | {"order": invoice["order"] | {"amount": "12.33"}}
         self.assertEqual(self._post(self._raw(mismatch)).status_code, 400)
         self.assertEqual(self._post(self._raw(invoice | {"project_id": "prj_elsewhere"})).status_code, 401)
@@ -304,6 +307,45 @@ class TestPaymosWebhook(HttpCase):
         self.factory.assert_not_called()
         self.assertFalse(self._queue(tx))
         self.assertEqual(tx.state, "pending")
+
+    def test_chunked_fast_transition_and_shared_project_non_odoo_webhooks(self):
+        order, tx, attempt = self._attempt()
+        # Non-Odoo invoice in the same project with valid HMAC returns 200 (ignored); bad signature returns 401.
+        other_inv = {
+            "invoice_id": "inv_external_app_1",
+            "project_id": _PROJECT,
+            "status": "paid",
+            "is_final": True,
+            "is_test": True,
+            "order": {"external_id": "other_app_999", "amount": "50.00", "currency": "EUR"},
+        }
+        other_raw = self._raw(other_inv, "evt_other_app_1")
+        self.assertEqual(self._post(other_raw, signature="t=1,v1=bad").status_code, 401)
+        self.assertEqual(self._post(other_raw).status_code, 200)
+        self.factory.assert_not_called()
+
+        # Chunked transfer-encoded fast-transition webhook (confirming -> live paid) returns 200 and settles.
+        confirming = self._invoice(attempt, status="confirming", is_final=False)
+        paid_live = self._invoice(attempt, status="paid", is_final=True)
+        self.client.invoices.get.return_value = paid_live
+        chunked_raw = self._raw(confirming, "evt_chunked_confirming", "invoice.confirming")
+        self.assertEqual(
+            self._post(iter((chunked_raw[:32], chunked_raw[32:])), signature=self._signature(chunked_raw)).status_code,
+            200,
+        )
+        self._consume(tx, post_process=False)
+        self.assertEqual((tx.state, attempt.disposition, order.state), ("done", "paid", "draft"))
+
+        # Late paid -> paid_over webhook after settlement returns 200 and records paid_over event.
+        paid_over_live = self._invoice(
+            attempt, status="paid_over", is_final=True,
+            payment={"currency": "USDT", "network": "TRC20", "expected": "10", "paid": "12", "remaining": "0"},
+        )
+        self.client.invoices.get.return_value = paid_over_live
+        self.assertEqual(self._post(self._raw(paid_over_live, "evt_late_paid_over", "invoice.paid_over")).status_code, 200)
+        self.assertTrue(self.env["paymos.event"].sudo().search([
+            ("attempt_id", "=", attempt.id), ("provider_status", "=", "paid_over"), ("consumed", "=", True),
+        ]))
 
     def test_same_event_id_changed_bytes_stops_projection(self):
         _order, tx, attempt = self._attempt()

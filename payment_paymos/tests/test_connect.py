@@ -264,6 +264,8 @@ class TestPaymosConnect(TransactionCase):
             (("paymos_config", "environments", "live", "webhook_secret"), "whsec_test_mock", "invalid_credentials"),
             (("paymos_config", "environments", "sandbox", "base_url"), "https://evil.test", "invalid_credentials"),
             (("paymos_config", "environments", "sandbox", "project_id"), "prj_other", "binding_mismatch"),
+            (("paymos_config", "environments", "sandbox", "capabilities"), [], "invalid_credentials"),
+            (("paymos_config", "environments", "live", "refund_contract_version"), None, "invalid_credentials"),
         ):
             with self.subTest(path=path):
                 approved = _approved()
@@ -387,7 +389,7 @@ class TestPaymosConnect(TransactionCase):
         self.assertEqual(self._provider_connection(provider, _approved()), {"status": "connected"})
         self.assertEqual(provider.paymos_connection_status, "connected")
         self.assertEqual(provider.paymos_project_alias, "…j_mock")
-        self.assertFalse(provider.active)
+        self.assertTrue(provider.active)
         self.assertFalse(provider.is_published)
         self.assertFalse(provider.is_live)
         first = provider.sudo().paymos_active_connection_id
@@ -408,9 +410,9 @@ class TestPaymosConnect(TransactionCase):
         self.assertEqual((first_live.project_id, first_live.generation, first_live.environment),
                          ("prj_mock", 1, "live"))
         self.assertTrue(provider.is_live)
-        self.assertFalse(provider.active)
+        self.assertTrue(provider.active)
         self.assertFalse(provider.is_published)
-        provider.write({"active": True, "is_published": True})
+        provider.write({"is_published": True})
         self.assertEqual(provider._paymos_checkout_connection(), first_live)
 
         approved = _approved()
@@ -419,7 +421,7 @@ class TestPaymosConnect(TransactionCase):
         current = provider.sudo().paymos_active_connection_id
         self.assertEqual((current.generation, current.environment), (2, "sandbox"))
         self.assertFalse(provider.is_live)
-        self.assertFalse(provider.active)
+        self.assertTrue(provider.active)
         self.assertFalse(provider.is_published)
         original = connect.open_credentials(
             first.credentials_envelope, provider_id=provider.id, company_id=self.company_b.id,
@@ -436,6 +438,8 @@ class TestPaymosConnect(TransactionCase):
         with self._request_session(self.admin_b):
             provider.action_paymos_disconnect()
         self.assertEqual(provider.paymos_connection_status, "disconnected")
+        self.assertTrue(provider.active)
+        self.assertFalse(provider.is_published)
         self.assertFalse(provider.sudo().paymos_active_connection_id)
         self.assertFalse(provider._paymos_checkout_connection())
         self.assertEqual(self._provider_connection(provider, foreign_project), {"status": "conflict"})
@@ -512,10 +516,10 @@ class TestPaymosConnect(TransactionCase):
         self.assertEqual(ordinary.name, "Ordinary Provider Renamed")
 
         created = provider.env["payment.provider"].with_context(
-            default_code="paymos", default_active=True, default_is_live=True, default_is_published=True,
+            default_code="paymos", default_active=False, default_is_live=True, default_is_published=True,
         ).create({"name": "New Paymos Provider Identity", "company_id": self.company_b.id})
         self.assertEqual(created.code, "paymos")
-        self.assertFalse(created.active)
+        self.assertTrue(created.active)
         self.assertFalse(created.is_published)
         self.assertFalse(created.is_live)
 
@@ -530,36 +534,67 @@ class TestPaymosConnect(TransactionCase):
         excluded_parent.check_access("write")
         self.assertEqual(self._provider_connection(parent, _approved()), {"status": "connected"})
 
-        for field in ("active", "is_published"):
-            with self.assertRaises(AccessError):
-                excluded_parent.write({field: True})
-            with self.assertRaises(UserError):
-                provider.write({field: True})
-        self.assertFalse(provider.active)
+        with self.assertRaises(AccessError):
+            excluded_parent.write({"is_published": True})
+        with self.assertRaises(AccessError):
+            excluded_parent.write({"active": False})
+        with self.assertRaises(UserError):
+            provider.write({"is_published": True})
+        self.assertTrue(provider.active)
         self.assertFalse(provider.is_published)
 
         self.assertEqual(self._provider_connection(provider, _approved()), {"status": "connected"})
-        parent.write({"active": True, "is_published": True})
-        provider.write({"active": True, "is_published": True})
+        parent.write({"is_published": True})
+        provider.write({"is_published": True})
+        website_b = self.env["website"].sudo().create({
+            "name": "Paymos Connect Website B", "company_id": self.company_b.id,
+        })
+        product_b = self.env["product.product"].sudo().create({
+            "name": "Paymos Connect Service B", "type": "service", "list_price": 1.0,
+        })
+        order_b = self.env["sale.order"].sudo().with_company(self.company_b).create({
+            "partner_id": self.company_b.partner_id.id,
+            "company_id": self.company_b.id,
+            "website_id": website_b.id,
+            "order_line": [Command.create({
+                "product_id": product_b.id, "product_uom_qty": 1, "price_unit": 1.0,
+                "tax_ids": [Command.clear()],
+            })],
+        })
         provider_model = provider.env["payment.provider"].sudo()
+        # Unavailable without a website sale order (e.g., /my/invoices, /payment/pay).
+        no_order_available = provider_model._find_available_providers(
+            self.company_b.id, self.company_b.partner_id.id, 1.0,
+            currency_id=order_b.currency_id.id,
+        )
+        self.assertNotIn(provider.id, no_order_available.ids)
+        # Unavailable for partial / down payment amounts.
+        partial_available = provider_model._find_available_providers(
+            self.company_b.id, self.company_b.partner_id.id, 0.5,
+            currency_id=order_b.currency_id.id, sale_order_id=order_b.id, website_id=website_b.id,
+        )
+        self.assertNotIn(provider.id, partial_available.ids)
+        # Available for full-amount website sale order in matching company.
         available = provider_model._find_available_providers(
             self.company_b.id, self.company_b.partner_id.id, 1.0,
-            currency_id=self.company_b.currency_id.id,
+            currency_id=order_b.currency_id.id, sale_order_id=order_b.id, website_id=website_b.id,
         )
         self.assertIn(provider.id, available.ids)
         self.assertNotIn(parent.id, available.ids)
+        # Supported currencies match Paymos FiatCurrency catalog.
+        self.assertIn("EUR", set(provider.sudo()._get_supported_currencies().mapped("name")))
+        self.assertNotIn("XAF", set(provider.sudo()._get_supported_currencies().mapped("name")))
 
         parameters.set_str("web.base.url", "https://stale-origin.example")
         available = provider_model._find_available_providers(
             self.company_b.id, self.company_b.partner_id.id, 1.0,
-            currency_id=self.company_b.currency_id.id,
+            currency_id=order_b.currency_id.id, sale_order_id=order_b.id, website_id=website_b.id,
         )
         self.assertNotIn(provider.id, available.ids)
-        provider.write({"active": False, "is_published": False})
-        for field in ("active", "is_published"):
-            with self.assertRaises(UserError):
-                provider.write({field: True})
-        self.assertFalse(provider.active)
+        provider.write({"is_published": False})
+        with self.assertRaises(UserError):
+            provider.write({"is_published": True})
+        self.assertTrue(provider.active)
         self.assertFalse(provider.is_published)
 
     def test_native_paymos_redirect_view_without_validation(self):

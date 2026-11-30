@@ -1,7 +1,9 @@
+import hashlib
+import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from odoo import api, models
+from odoo import api, fields, models
 from odoo.addons.payment import utils as payment_utils
 from odoo.addons.payment.controllers.payment_status import PaymentStatus
 from odoo.exceptions import AccessError, UserError, ValidationError
@@ -19,7 +21,7 @@ _POST_PROCESS_FIELDS = frozenset({"is_post_processed", "invoice_ids", "payment_i
 _BINDING_FIELDS = frozenset({
     "provider_id", "provider_code", "company_id", "payment_method_id", "payment_method_code",
     "amount", "currency_id", "sale_order_ids", "partner_id", "operation", "reference",
-    "source_transaction_id", "child_transaction_ids", "refunds_ids", "is_live", "capture_manually",
+    "source_transaction_id", "child_transaction_ids", "is_live", "capture_manually",
     "token_id", "tokenize", "landing_route", "payment_data_ids",
 })
 _PROTECTED_FIELDS = _BINDING_FIELDS | _PROJECTION_FIELDS | _POST_PROCESS_FIELDS
@@ -32,6 +34,103 @@ _EMPTY_ON_CREATE = (
 
 class PaymentTransaction(models.Model):
     _inherit = "payment.transaction"
+
+    paymos_attempt_disposition = fields.Char(
+        string="Paymos attempt status",
+        compute="_compute_paymos_status",
+        groups="base.group_system",
+    )
+    paymos_attempt_review_reason = fields.Char(
+        string="Paymos attempt review reason",
+        compute="_compute_paymos_status",
+        groups="base.group_system",
+    )
+    paymos_refund_state = fields.Char(
+        string="Paymos refund status",
+        compute="_compute_paymos_status",
+        groups="base.group_system",
+    )
+    paymos_refund_review_reason = fields.Char(
+        string="Paymos refund review reason",
+        compute="_compute_paymos_status",
+        groups="base.group_system",
+    )
+    paymos_has_overpayment = fields.Boolean(
+        string="Paymos overpayment refundable",
+        compute="_compute_paymos_status",
+        groups="base.group_system",
+    )
+
+    @api.depends("provider_code", "state", "operation", "company_id", "source_transaction_id")
+    @api.depends_context("uid", "allowed_company_ids")
+    def _compute_paymos_status(self):
+        allowed_companies = self.env.companies
+        attempts_model = self.env["paymos.attempt"].sudo()
+        refunds_model = self.env["paymos.refund"].sudo()
+        for tx in self:
+            tx.paymos_attempt_disposition = False
+            tx.paymos_attempt_review_reason = False
+            tx.paymos_refund_state = False
+            tx.paymos_refund_review_reason = False
+            tx.paymos_has_overpayment = False
+            if tx.provider_code != "paymos" or tx.company_id not in allowed_companies:
+                continue
+            if tx.operation == "refund":
+                op = refunds_model.search([("child_transaction_id", "=", tx.id)], limit=1)
+                attempt = op.attempt_id if op else attempts_model
+            else:
+                attempt = attempts_model.search([("transaction_id", "=", tx.id)], limit=1)
+                op = refunds_model.search(
+                    [("attempt_id", "=", attempt.id)], order="id desc", limit=1,
+                ) if attempt else refunds_model
+            if attempt:
+                tx.paymos_attempt_disposition = attempt.disposition
+                tx.paymos_attempt_review_reason = attempt.review_reason
+            if op:
+                tx.paymos_refund_state = op.state
+                tx.paymos_refund_review_reason = op.review_reason
+            if (
+                tx.state == "done"
+                and tx.operation == "online_redirect"
+                and attempt
+                and refund.has_verified_overpayment(attempt)
+            ):
+                completed_overpay = refunds_model.search_count([
+                    ("attempt_id", "=", attempt.id),
+                    ("mode", "=", "overpayment"),
+                    ("state", "=", "completed"),
+                ], limit=1)
+                tx.paymos_has_overpayment = not completed_overpay
+
+    def action_paymos_view_attempts(self):
+        self.ensure_one()
+        self._paymos_check_admin_access()
+        tx_id = self.source_transaction_id.id if self.operation == "refund" else self.id
+        return {
+            "type": "ir.actions.act_window",
+            "name": self.env._("Paymos Payment Attempts"),
+            "res_model": "paymos.attempt",
+            "view_mode": "list,form",
+            "domain": [("transaction_id", "=", tx_id)],
+            "context": {"create": False, "edit": False, "delete": False},
+        }
+
+    def action_paymos_view_refunds(self):
+        self.ensure_one()
+        self._paymos_check_admin_access()
+        domain = (
+            [("child_transaction_id", "=", self.id)]
+            if self.operation == "refund"
+            else [("parent_transaction_id", "=", self.id)]
+        )
+        return {
+            "type": "ir.actions.act_window",
+            "name": self.env._("Paymos Refund Operations"),
+            "res_model": "paymos.refund",
+            "view_mode": "list,form",
+            "domain": domain,
+            "context": {"create": False, "edit": False, "delete": False},
+        }
 
     @api.model_create_multi
     def create(self, vals_list):
@@ -56,6 +155,8 @@ class PaymentTransaction(models.Model):
                 if values.get("source_transaction_id"):
                     raise AccessError(self.env._("Paymos checkout requires an original transaction."))
                 currency = self.env["res.currency"].browse(values.get("currency_id"))
+                if not currency or currency.name not in payment.SUPPORTED_CURRENCIES:
+                    raise ValidationError(self.env._("Paymos does not support this currency."))
                 try:
                     money.native_amount(values.get("amount"), currency)
                 except money.AmountError:
@@ -209,6 +310,23 @@ class PaymentTransaction(models.Model):
             with self._paymos_allow_write(_STATE_FIELDS):
                 self.with_context(payment_safe_write=True)._set_pending()
 
+    def _paymos_cancel_draft(self):
+        self.ensure_one()
+        if self.state == "draft":
+            with self._paymos_allow_write(_STATE_FIELDS):
+                self.with_context(payment_safe_write=True)._set_canceled()
+
+    def _paymos_cancel_rejected_refund(self):
+        self.ensure_one()
+        if (
+            self.operation == "refund"
+            and self.state in ("draft", "pending")
+            and not self.payment_id
+            and not self.is_post_processed
+        ):
+            with self._paymos_allow_write(_STATE_FIELDS):
+                self.with_context(payment_safe_write=True)._set_canceled()
+
     def _paymos_attempt(self):
         self.ensure_one()
         return self.env["paymos.attempt"].sudo().search([("transaction_id", "=", self.id)], limit=1)
@@ -289,12 +407,32 @@ class PaymentTransaction(models.Model):
             or not self._paymos_marker_matches(marker)
         ):
             return
-        if not self.try_lock_for_update(allow_referencing=True):
-            raise payment.CheckoutError("checkout_busy")
+
+        # Fetch authoritative API snapshot BEFORE acquiring FOR UPDATE row locks.
         if marker.kind == "invoice":
-            if not payment.validate_invoice_marker(marker):
+            snapshot = payment.fetch_invoice_marker_snapshot(marker)
+        else:
+            snapshot = refund.fetch_refund_marker_snapshot(self, marker)
+        if snapshot is None:
+            return
+
+        # Acquire locks in canonical order: sale_order -> parent_transaction [-> child_transaction].
+        if marker.kind == "invoice":
+            payment._lock_attempt_transaction(marker.attempt_id)
+        else:
+            refund._lock_refund(marker.attempt_id, self)
+
+        marker.invalidate_recordset(["consumed"])
+        if (
+            not marker.exists() or marker.consumed or marker.target_state not in ("done", "cancel")
+            or not self._paymos_marker_matches(marker)
+        ):
+            return
+
+        if marker.kind == "invoice":
+            if not payment.validate_invoice_marker(marker, snapshot=snapshot, locked=True):
                 return
-        elif not self._paymos_validate_refund_marker(marker):
+        elif not self._paymos_validate_refund_marker(marker, snapshot=snapshot, locked=True):
             return
 
         verified = {
@@ -313,6 +451,22 @@ class PaymentTransaction(models.Model):
             attempt = marker.attempt_id
             disposition = "paid" if marker.target_state == "done" else marker.provider_status
             attempt.write({"disposition": disposition, "review_reason": False})
+            fresh = snapshot[0]
+            if (
+                marker.target_state == "done"
+                and marker.provider_status == "paid"
+                and fresh.get("status") == "paid_over"
+            ):
+                coverage = payment._coverage(fresh)
+                evidence = json.dumps([
+                    attempt.id, attempt.invoice_id, "paid_over",
+                    coverage[0], coverage[1], format(coverage[2], "f"), format(coverage[3], "f"),
+                ], separators=(",", ":"))
+                digest = hashlib.sha256(evidence.encode("utf-8")).hexdigest()
+                payment.record_projection(
+                    attempt, event_id=f"reconcile_overpay_{digest}", raw_sha256=digest,
+                    provider_status="paid_over", target_state="observe", coverage=coverage,
+                )
         else:
             refund.finish_projection(transaction, marker)
         marker.consumed = True
@@ -384,8 +538,8 @@ class PaymentTransaction(models.Model):
     def _paymos_process_withdrawal(self, event):
         return refund.process_withdrawal(self, event)
 
-    def _paymos_validate_refund_marker(self, marker):
-        return refund.validate_marker(self, marker)
+    def _paymos_validate_refund_marker(self, marker, *, snapshot=refund._UNSET, locked=False):
+        return refund.validate_marker(self, marker, snapshot=snapshot, locked=locked)
 
     def _paymos_refund_postprocess_marker(self):
         return refund.postprocess_marker(self)

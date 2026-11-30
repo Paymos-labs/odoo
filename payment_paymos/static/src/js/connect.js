@@ -10,10 +10,10 @@ class PaymosConnectDialog extends Component {
     static components = { Dialog };
     static template = xml`
         <Dialog title="this.title" size="'md'">
-            <p t-esc="this.status()" role="status" aria-live="polite"/>
+            <p t-out="this.status()" role="status" aria-live="polite"/>
             <div t-if="this.pending()">
                 <p>Enter this user code if Paymos asks for it.</p>
-                <p><code class="fs-5" t-esc="this.props.userCode"/></p>
+                <p><code class="fs-5" t-out="this.props.userCode"/></p>
                 <a t-att-href="this.props.verificationUrl" target="_blank"
                    rel="noopener noreferrer" class="btn btn-primary">Open Paymos</a>
             </div>
@@ -38,30 +38,47 @@ class PaymosConnectDialog extends Component {
         this.title = _t("Connect Paymos");
         this.status = signal(_t("Approve this Odoo store in Paymos. This window checks for approval automatically."));
         this.pending = signal(true);
+        this.alive = true;
+        this.timer = null;
         onMounted(() => this.schedule(this.props.retryAfter));
-        onWillDestroy(() => browser.clearTimeout(this.timer));
+        onWillDestroy(() => {
+            this.alive = false;
+            browser.clearTimeout(this.timer);
+        });
     }
 
     schedule(seconds) {
-        const delay = Math.max(1, Math.min(60, seconds));
+        if (!this.alive) {
+            return;
+        }
+        const delay = Math.max(1, Math.min(60, Number(seconds) || 5));
         this.timer = browser.setTimeout(() => this.poll(), delay * 1000);
     }
 
     async poll() {
+        if (!this.alive) {
+            return;
+        }
         try {
             const result = await this.orm.call("payment.provider", "action_paymos_poll", [
                 [this.props.providerId],
                 this.props.flowId,
             ]);
+            if (!this.alive) {
+                return;
+            }
             if (result.status === "waiting") {
                 this.schedule(result.retry_after);
                 return;
             }
             if (result.status === "connected") {
-                this.notification.add(_t("Paymos is connected in Sandbox. Enable and publish it to accept test payments."), {
+                this.notification.add(_t("Paymos is connected in Sandbox. Publish it to accept test payments."), {
                     type: "success",
                 });
                 await this.action.doAction({ type: "ir.actions.client", tag: "soft_reload" });
+                if (!this.alive) {
+                    return;
+                }
                 this.props.close();
                 return;
             }
@@ -72,26 +89,59 @@ class PaymosConnectDialog extends Component {
             };
             this.status.set(messages[result.status] || _t("Paymos could not verify this connection."));
         } catch {
+            if (!this.alive) {
+                return;
+            }
             this.status.set(_t("Paymos could not verify this connection. Start Connect again."));
         }
-        this.pending.set(false);
+        if (this.alive) {
+            this.pending.set(false);
+        }
     }
 }
 
 
-function openPaymosConnect(_env, action) {
-    const { provider_id, flow_id, user_code, verification_url, approval_origin, retry_after } = action.params;
-    const approval = new URL(verification_url);
+function resolveService(env, name) {
+    if (env && env.services && env.services[name]) {
+        return env.services[name];
+    }
+    return useService(name);
+}
+
+
+function openPaymosConnect(firstArg, secondArg) {
+    const isEnvActionPair = Boolean(
+        firstArg && typeof firstArg === "object" && !("params" in firstArg)
+        && secondArg && typeof secondArg === "object"
+        && ("params" in secondArg || "tag" in secondArg || "type" in secondArg)
+    );
+    const env = isEnvActionPair ? firstArg : firstArg?.env;
+    const action = isEnvActionPair ? secondArg : firstArg;
+    const notification = resolveService(env, "notification");
+    const dialog = resolveService(env, "dialog");
+    const params = action && typeof action === "object" ? action.params : null;
+    if (!params || typeof params !== "object") {
+        notification.add(_t("Paymos returned an invalid approval URL."), { type: "danger" });
+        return;
+    }
+    const { provider_id, flow_id, user_code, verification_url, approval_origin, retry_after } = params;
+    let approval;
+    try {
+        approval = new URL(verification_url);
+    } catch {
+        notification.add(_t("Paymos returned an invalid approval URL."), { type: "danger" });
+        return;
+    }
     if (
         approval.origin !== approval_origin ||
         approval.protocol !== "https:" ||
         approval.pathname !== "/connect/cms/verify" ||
         approval.username || approval.password || approval.hash
     ) {
-        useService("notification").add(_t("Paymos returned an invalid approval URL."), { type: "danger" });
+        notification.add(_t("Paymos returned an invalid approval URL."), { type: "danger" });
         return;
     }
-    useService("dialog").add(PaymosConnectDialog, {
+    dialog.add(PaymosConnectDialog, {
         providerId: provider_id,
         flowId: flow_id,
         userCode: user_code,

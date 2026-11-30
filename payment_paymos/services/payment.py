@@ -5,6 +5,7 @@ import json
 import math
 import re
 import secrets
+import unicodedata
 from decimal import Decimal
 
 from odoo.tools import SQL
@@ -13,6 +14,14 @@ from . import connect, money, refund, sdk
 
 
 START_URL = "/payment/paymos/start"
+RETURN_URL = "/payment/paymos/return"
+SUPPORTED_CURRENCIES = frozenset({
+    "AED", "ARS", "AUD", "BDT", "BHD", "BMD", "BRL", "CAD", "CHF", "CLP",
+    "CNY", "CZK", "DKK", "EUR", "GBP", "GEL", "HKD", "HUF", "IDR", "ILS",
+    "INR", "JPY", "KRW", "KWD", "LKR", "MMK", "MXN", "MYR", "NGN", "NOK",
+    "NZD", "PHP", "PKR", "PLN", "RUB", "SAR", "SEK", "SGD", "THB", "TRY",
+    "TWD", "UAH", "USD", "VND", "ZAR",
+})
 _REPLACEABLE = ("cancelled", "expired")
 _RESUMABLE = ("prepared", "open")
 _OPEN_INVOICES = ("awaiting_client", "awaiting_payment", "confirming", "underpaid_waiting")
@@ -23,6 +32,31 @@ _MAX_INT32 = 2147483647
 _UNIT_AMOUNT_RE = re.compile(r"(?:0|[1-9][0-9]{0,19})(?:\.[0-9]{1,18})?")
 _TAG_RE = re.compile(r"<!--[\s\S]*?-->|</?[A-Za-z!/?][^>]*>")
 _BREAK_TAG_RE = re.compile(r"<br\s*/?>|</(?:p|div|li)>", re.IGNORECASE)
+_TEMPLATE_OPENERS = ("{{", "${", "#{", "{%", "<%")
+_EVENT_ATTR_RE = re.compile(r"""(?<=[\s"'`/])(?P<attr>on[a-z]{3,})\s*=""", re.IGNORECASE | re.ASCII)
+_HTML_EVENT_ATTRIBUTES = frozenset({
+    "onabort", "onafterprint", "onanimationcancel", "onanimationend", "onanimationiteration", "onanimationstart",
+    "onauxclick", "onbeforecopy", "onbeforecut", "onbeforeinput", "onbeforematch", "onbeforepaste",
+    "onbeforeprint", "onbeforetoggle", "onbeforeunload", "onbegin", "onblur", "oncancel", "oncanplay",
+    "oncanplaythrough", "onchange", "onclick", "onclose", "oncommand", "oncontentvisibilityautostatechange",
+    "oncontextlost", "oncontextmenu", "oncontextrestored", "oncopy", "oncuechange", "oncut", "ondblclick",
+    "ondrag", "ondragend", "ondragenter", "ondragexit", "ondragleave", "ondragover", "ondragstart", "ondrop",
+    "ondurationchange", "onemptied", "onend", "onended", "onerror", "onfocus", "onfocusin", "onfocusout",
+    "onformdata", "onfullscreenchange", "onfullscreenerror", "ongotpointercapture", "onhashchange", "oninput",
+    "oninvalid", "onkeydown", "onkeypress", "onkeyup", "onlanguagechange", "onload", "onloadeddata",
+    "onloadedmetadata", "onloadend", "onloadstart", "onlostpointercapture", "onmessage", "onmessageerror",
+    "onmousedown", "onmouseenter", "onmouseleave", "onmousemove", "onmouseout", "onmouseover", "onmouseup",
+    "onmousewheel", "onoffline", "ononline", "onpagehide", "onpagereveal", "onpageshow", "onpageswap", "onpaste",
+    "onpause", "onplay", "onplaying", "onpointercancel", "onpointerdown", "onpointerenter", "onpointerleave",
+    "onpointermove", "onpointerout", "onpointerover", "onpointerrawupdate", "onpointerup", "onpopstate",
+    "onprogress", "onratechange", "onrepeat", "onreset", "onresize", "onscroll", "onscrollend", "onscrollsnapchange",
+    "onscrollsnapchanging", "onsearch", "onsecuritypolicyviolation", "onseeked", "onseeking", "onselect",
+    "onselectionchange", "onselectstart", "onslotchange", "onstalled", "onstorage", "onsubmit", "onsuspend",
+    "ontimeupdate", "ontoggle", "ontouchcancel", "ontouchend", "ontouchmove", "ontouchstart", "ontransitioncancel",
+    "ontransitionend", "ontransitionrun", "ontransitionstart", "onunhandledrejection", "onunload",
+    "onvolumechange", "onwaiting", "onwebkitanimationend", "onwebkitanimationiteration", "onwebkitanimationstart",
+    "onwebkittransitionend", "onwheel",
+})
 _UNSET = object()
 
 
@@ -113,6 +147,21 @@ def _checkout_order(transaction):
     return order
 
 
+def _credentials_for_connection(connection):
+    try:
+        return connect.open_credentials(
+            connection.credentials_envelope,
+            provider_id=connection.provider_id.id,
+            company_id=connection.company_id.id,
+            generation=connection.generation,
+            source_url=connection.source_url,
+            environment=connection.environment,
+            project_id=connection.project_id,
+        )
+    except connect.ConnectError:
+        raise CheckoutError("connection_unavailable") from None
+
+
 def _checkout_snapshot(transaction, order, provider):
     if (
         order.state not in ("draft", "sent")
@@ -134,7 +183,12 @@ def _checkout_snapshot(transaction, order, provider):
     connection = provider._paymos_checkout_connection()
     if not connection or transaction.is_live is not (connection.environment == "live"):
         raise CheckoutError("connection_unavailable")
+    credentials = _credentials_for_connection(connection)
+    if credentials.refund_contract_version != 1 or "invoice_refunds_v1" not in credentials.capabilities:
+        raise CheckoutError("connection_unavailable")
     currency = order.currency_id
+    if not currency or currency.name not in SUPPORTED_CURRENCIES:
+        raise CheckoutError("unsupported_currency")
     try:
         amount = money.native_amount(transaction.amount, currency)
         total = money.native_amount(order.amount_total, currency)
@@ -157,13 +211,90 @@ def _clean_utf8(value):
     return clean
 
 
+def _is_bidi(char):
+    code = ord(char)
+    return 0x202A <= code <= 0x202E or 0x2066 <= code <= 0x2069
+
+
+def _is_control(char, *, allow_multiline):
+    if allow_multiline and char in ("\n", "\r", "\t"):
+        return False
+    return unicodedata.category(char) == "Cc"
+
+
+def _has_tag_like_markup(normalized):
+    start = 0
+    length = len(normalized)
+    while True:
+        idx = normalized.find("<", start)
+        if idx < 0 or idx + 1 >= length:
+            return False
+        nxt = normalized[idx + 1]
+        if nxt in "/!?" or unicodedata.category(nxt).startswith("L"):
+            return True
+        start = idx + 1
+
+
+def _has_event_attribute_after_quote(normalized):
+    first_quote = -1
+    for quote in ('"', "'", "`"):
+        pos = normalized.find(quote)
+        if pos >= 0 and (first_quote < 0 or pos < first_quote):
+            first_quote = pos
+    if first_quote < 0 or first_quote + 1 >= len(normalized):
+        return False
+    for match in _EVENT_ATTR_RE.finditer(normalized, first_quote):
+        if match.group("attr").lower() in _HTML_EVENT_ATTRIBUTES:
+            return True
+    return False
+
+
+def _has_suspicious_line_text(value, *, allow_multiline):
+    """Mirror Paymos SuspiciousInputDetector.InspectLineText."""
+    if not value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    normalized = unicodedata.normalize("NFKC", value)
+    if any(opener in normalized for opener in _TEMPLATE_OPENERS):
+        return True
+    if _has_tag_like_markup(normalized) or _has_event_attribute_after_quote(normalized):
+        return True
+    for char in normalized:
+        if _is_bidi(char) or _is_control(char, allow_multiline=allow_multiline):
+            return True
+    return False
+
+
+def _strip_html_and_controls(clean, *, allow_multiline):
+    text = _BREAK_TAG_RE.sub("\n", clean) if allow_multiline else clean
+    text = _TAG_RE.sub("", text)
+    text = html.unescape(text)
+    if allow_multiline:
+        text = _BREAK_TAG_RE.sub("\n", text)
+    text = _TAG_RE.sub("", text)
+    if allow_multiline:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    else:
+        text = re.sub(r"[\r\n\t]+", " ", text)
+    return "".join(
+        char for char in text
+        if not _is_bidi(char) and not _is_control(char, allow_multiline=allow_multiline)
+    )
+
+
 def _normalize_title(value):
     clean = _clean_utf8(value)
     if clean is None:
         return None
-    stripped = html.unescape(_TAG_RE.sub("", clean)).replace("\x00", "")
-    collapsed = re.sub(r"[\r\n\t]+", " ", stripped).strip()
-    if not collapsed or len(collapsed) > _MAX_TITLE_SCALARS:
+    collapsed = _strip_html_and_controls(clean, allow_multiline=False).strip()
+    if (
+        not collapsed
+        or len(collapsed) > _MAX_TITLE_SCALARS
+        or _has_suspicious_line_text(collapsed, allow_multiline=False)
+    ):
         return None
     return collapsed
 
@@ -172,15 +303,15 @@ def _normalize_description(value):
     clean = _clean_utf8(value)
     if clean is None:
         return None
-    with_breaks = _BREAK_TAG_RE.sub("\n", clean)
-    decoded = html.unescape(_TAG_RE.sub("", with_breaks)).replace("\x00", "")
-    normalized = decoded.replace("\r\n", "\n").replace("\r", "\n").strip()
+    normalized = _strip_html_and_controls(clean, allow_multiline=True).strip()
     if not normalized:
         return None
     if len(normalized) > _MAX_DESCRIPTION_SCALARS:
         normalized = normalized[:_MAX_DESCRIPTION_SCALARS].rstrip()
         if not normalized:
             return None
+    if _has_suspicious_line_text(normalized, allow_multiline=True):
+        return None
     return normalized
 
 
@@ -376,12 +507,25 @@ def prepare_attempt(transaction):
     attempts = transaction.env["paymos.attempt"].sudo()
     current = _current_attempt(attempts, order)
     if current:
-        _assert_attempt_snapshot(current, order, provider, connection, amount, currency, products_json)
-        original = current.transaction_id
-        if _checkout_order(original) != order:
-            raise CheckoutError("order_changed")
-        _checkout_snapshot(original, order, provider)
-        return current
+        try:
+            _assert_attempt_snapshot(current, order, provider, connection, amount, currency, products_json)
+            original = current.transaction_id
+            if _checkout_order(original) != order:
+                raise CheckoutError("order_changed")
+            _checkout_snapshot(original, order, provider)
+            return current
+        except CheckoutError:
+            original = current.transaction_id
+            if (
+                current.disposition != "prepared"
+                or current.invoice_id
+                or original.state != "draft"
+                or original == transaction
+            ):
+                raise
+            current.write({"disposition": "cancelled"})
+            if hasattr(original, "_paymos_cancel_draft"):
+                original._paymos_cancel_draft()
 
     if attempts.search_count([("transaction_id", "=", transaction.id)], limit=1):
         # A new generation requires a new native transaction.
@@ -403,6 +547,27 @@ def prepare_attempt(transaction):
     })
 
 
+def _is_vendor_error(error, name="PaymosError"):
+    if isinstance(error, (OSError, sdk.PaymosSdkError)):
+        return False
+    try:
+        error_type = getattr(sdk._vendor(), name, None)
+    except sdk.PaymosSdkError:
+        return False
+    return isinstance(error_type, type) and isinstance(error, error_type)
+
+
+def _create_invoice_call(client, payload):
+    try:
+        if callable(getattr(client, "request", None)):
+            return client.request("POST", "/v1/invoices", payload)
+        return client.invoices.create(**payload)
+    except Exception as error:
+        if _is_vendor_error(error, "ApiError") and getattr(error, "status", None) in (400, 422):
+            raise CheckoutError("invoice_rejected") from None
+        raise
+
+
 def _request_invoice(attempt):
     credentials = credentials_for_attempt(attempt)
     client = _sdk_call(sdk.make_client, credentials)
@@ -417,9 +582,7 @@ def _request_invoice(attempt):
     products = _attempt_products(attempt)
     if products is not None:
         payload["products"] = products
-    if callable(getattr(client, "request", None)):
-        return _sdk_call(client.request, "POST", "/v1/invoices", payload)
-    return _sdk_call(client.invoices.create, **payload)
+    return _sdk_call(_create_invoice_call, client, payload)
 
 
 def _checkout_url(invoice, invoice_id):
@@ -458,6 +621,27 @@ def start_attempt(attempt):
     transaction = attempt.transaction_id
     order = _checkout_order(transaction)
     provider = transaction.provider_id
+
+    # Pre-check invariants before outbound HTTPS without holding FOR UPDATE across I/O.
+    connection, amount, currency = _checkout_snapshot(transaction, order, provider)
+    if _current_attempt(attempt.env["paymos.attempt"], order) != attempt:
+        raise CheckoutError("order_changed")
+    _assert_attempt_snapshot(attempt, order, provider, connection, amount, currency)
+    assert_accounting_ready(provider, transaction.currency_id)
+
+    try:
+        invoice = _request_invoice(attempt)
+    except CheckoutError as error:
+        if error.code == "invoice_rejected":
+            raise
+        # Outcome is unknown (network/5xx/timeout): lock and mark pending so retries reuse external_order_id.
+        _lock_checkout(order, provider)
+        if not transaction.try_lock_for_update(allow_referencing=True):
+            raise CheckoutError("checkout_busy") from None
+        transaction._paymos_monitor_checkout()
+        transaction._paymos_mark_checkout_pending()
+        raise
+
     _lock_checkout(order, provider)
     if not transaction.try_lock_for_update(allow_referencing=True):
         raise CheckoutError("checkout_busy")
@@ -465,11 +649,10 @@ def start_attempt(attempt):
     if _current_attempt(attempt.env["paymos.attempt"], order) != attempt:
         raise CheckoutError("order_changed")
     _assert_attempt_snapshot(attempt, order, provider, connection, amount, currency)
-
     assert_accounting_ready(provider, transaction.currency_id)
+
     transaction._paymos_monitor_checkout()
     transaction._paymos_mark_checkout_pending()
-    invoice = _request_invoice(attempt)
     invoice_id = check_invoice_binding(invoice, attempt)
     try:
         if (
@@ -509,10 +692,10 @@ class WebhookError(ValueError):
 def _sdk_call(operation, *args, **kwargs):
     try:
         return operation(*args, **kwargs)
-    except refund.RefundSnapshotError:
+    except (CheckoutError, refund.RefundSnapshotError):
         raise
     except Exception as error:
-        if isinstance(error, (OSError, sdk.PaymosSdkError)) or isinstance(error, sdk._vendor().PaymosError):
+        if isinstance(error, (OSError, sdk.PaymosSdkError)) or _is_vendor_error(error, "PaymosError"):
             raise CheckoutError("connection_unavailable") from None
         raise
 
@@ -540,7 +723,7 @@ def _read_webhook(raw):
     return event
 
 
-def _webhook_attempt(env, data, *, withdrawal):
+def _webhook_scope(data):
     invoice_id = data.get("invoice_id")
     project_id = data.get("project_id")
     if (
@@ -550,9 +733,14 @@ def _webhook_attempt(env, data, *, withdrawal):
         or type(data.get("is_test")) is not bool
     ):
         raise WebhookError(400)
+    return invoice_id, project_id, "sandbox" if data["is_test"] else "live"
+
+
+def _webhook_attempt(env, data, *, withdrawal):
+    invoice_id, project_id, environment = _webhook_scope(data)
     scope = [
         ("project_id", "=", project_id),
-        ("environment", "=", "sandbox" if data["is_test"] else "live"),
+        ("environment", "=", environment),
     ]
     attempts = env["paymos.attempt"].sudo()
     attempt = attempts.search(scope + [("invoice_id", "=", invoice_id)], limit=1)
@@ -563,13 +751,34 @@ def _webhook_attempt(env, data, *, withdrawal):
             attempt = attempts.search(scope + [
                 ("invoice_id", "=", False), ("external_order_id", "=", external_id),
             ], limit=1)
-    if not attempt:
-        raise WebhookError(401)
-    return attempt
+    return attempt, project_id, environment
+
+
+def _verify_project_webhook(env, project_id, environment, raw, signature):
+    """Verify HMAC against any Paymos connection for this project/environment."""
+    connections = env["paymos.connection"].sudo().search([
+        ("project_id", "=", project_id),
+        ("environment", "=", environment),
+    ], order="generation desc", limit=16)
+    for connection in connections:
+        try:
+            credentials = _credentials_for_connection(connection)
+            verifier = _sdk_call(sdk.webhook_verifier, credentials)
+        except CheckoutError:
+            continue
+        if verifier.verify(signature, raw):
+            return True
+    return False
 
 
 def _attempt_lock(attempt):
     if not attempt.sale_order_id.try_lock_for_update(allow_referencing=True):
+        raise CheckoutError("checkout_busy")
+
+
+def _lock_attempt_transaction(attempt):
+    _attempt_lock(attempt)
+    if not attempt.transaction_id.try_lock_for_update(allow_referencing=True):
         raise CheckoutError("checkout_busy")
 
 
@@ -678,6 +887,16 @@ def _has_native_queue(transaction, payload):
     )))
 
 
+def _errored_queue_count(transaction, payload):
+    data = transaction.env["payment.data"]
+    data.flush_model(["transaction_id", "payload", "errored"])
+    rows = transaction.env.execute_query(SQL(
+        "SELECT COUNT(*) FROM payment_data WHERE transaction_id = %s AND errored IS TRUE "
+        "AND payload = %s::jsonb", transaction.id, json.dumps(payload),
+    ))
+    return rows[0][0] if rows else 0
+
+
 def record_projection(
     attempt, *, event_id, raw_sha256, provider_status, target_state, transaction=None,
     kind="invoice", refund_operation_id=0, provider_reference=None, coverage=None,
@@ -739,6 +958,8 @@ def record_projection(
 
 
 def _blocking_refund(client, credentials, attempt, invoice_id):
+    if credentials.refund_contract_version is None and not credentials.capabilities:
+        return False
     try:
         return _sdk_call(refund.blocking_full_refund, client, credentials, attempt, invoice_id)
     except refund.RefundSnapshotError as error:
@@ -747,26 +968,64 @@ def _blocking_refund(client, credentials, attempt, invoice_id):
         raise CheckoutError("refund_snapshot_unavailable") from None
 
 
-def _invoice_observation(attempt, fresh, signed, event_type, credentials, client):
+def _valid_invoice_progression(fresh, signed, event_type):
     status = fresh.get("status")
     final = fresh.get("is_final")
     if (
         status not in _INVOICE_STATUSES
         or type(final) is not bool
-        or (signed is not None and (signed.get("status") != status or signed.get("is_final") is not final))
-        or (event_type not in (None, "invoice.paid_late") and event_type != f"invoice.{status}")
+        or final is not (status not in _OPEN_INVOICES)
     ):
         raise CheckoutError("invoice_status_changed")
-
     late = fresh.get("paid_late_at") is not None
     if event_type == "invoice.paid_late" and not late:
         raise CheckoutError("invoice_status_changed")
+
+    if signed is None:
+        if event_type not in (None, "invoice.paid_late") and event_type != f"invoice.{status}":
+            raise CheckoutError("invoice_status_changed")
+        return status, final, late
+
+    signed_status = signed.get("status")
+    signed_final = signed.get("is_final")
+    if (
+        signed_status not in _INVOICE_STATUSES
+        or type(signed_final) is not bool
+        or signed_final is not (signed_status not in _OPEN_INVOICES)
+        or (event_type not in (None, "invoice.paid_late") and event_type != f"invoice.{signed_status}")
+        or (signed.get("paid_late_at") is not None and not late)
+    ):
+        raise CheckoutError("invoice_status_changed")
+
+    if signed_final:
+        if not final:
+            raise CheckoutError("invoice_status_changed")
+        if signed_status != status and (signed_status, status) != ("paid", "paid_over"):
+            raise CheckoutError("invoice_status_changed")
+    if signed_status in _PAID_STATUSES and status in _PAID_STATUSES and not late:
+        signed_token, signed_network, signed_expected, signed_paid = _coverage(signed)
+        fresh_token, fresh_network, fresh_expected, fresh_paid = _coverage(fresh)
+        if (
+            (signed_token, signed_network, signed_expected) != (fresh_token, fresh_network, fresh_expected)
+            or fresh_paid < signed_paid
+        ):
+            raise CheckoutError("invoice_status_changed")
+    return status, final, late
+
+
+def _invoice_observation(attempt, fresh, signed, event_type, credentials, client, *, blocking_refund=_UNSET):
+    status, final, late = _valid_invoice_progression(fresh, signed, event_type)
     current = _current_attempt(attempt.env["paymos.attempt"], attempt.sale_order_id)
     if late or (attempt != current and status in _PAID_STATUSES):
         if current and current != attempt:
             _mark_review(current, "previous_attempt_paid")
         return "observe", "paid_late" if late else "previous_attempt_paid", None
     if attempt.disposition in ("paid", *_REPLACEABLE) or attempt.review_reason in _HARD_REVIEW:
+        if attempt.disposition == "paid" and status == "paid_over" and final:
+            try:
+                return "observe", None, _coverage(fresh)
+            except CheckoutError:
+                return "observe", None, None
         return "observe", None, None
 
     if status in _PAID_STATUSES:
@@ -774,24 +1033,24 @@ def _invoice_observation(attempt, fresh, signed, event_type, credentials, client
             raise CheckoutError("invoice_status_changed")
         try:
             coverage = _coverage(fresh)
-            if signed is not None and (
-                signed.get("paid_late_at") is not None or _coverage(signed) != coverage
-            ):
-                raise CheckoutError("invoice_status_changed")
             assert_native_attempt(attempt)
         except CheckoutError as error:
             if error.code == "invoice_status_changed":
                 raise
             return "observe", error.code, None
         assert_accounting_ready(attempt.provider_id, attempt.transaction_id.currency_id)
-        if _blocking_refund(client, credentials, attempt, fresh["invoice_id"]):
+        has_blocking = (
+            _blocking_refund(client, credentials, attempt, fresh["invoice_id"])
+            if blocking_refund is _UNSET else blocking_refund
+        )
+        if has_blocking:
             return "observe", "external_full_refund", None
         return "done", None, coverage
 
     if status in _CLOSED_STATUSES:
         if not final:
             raise CheckoutError("invoice_status_changed")
-        if not _zero_paid(fresh) or (signed is not None and not _zero_paid(signed)):
+        if not _zero_paid(fresh):
             return "observe", "closed_with_money", None
         try:
             assert_native_attempt(attempt, check_order_amount=False)
@@ -804,10 +1063,36 @@ def _invoice_observation(attempt, fresh, signed, event_type, credentials, client
     return "observe", None, None
 
 
-def _queue_invoice(attempt, fresh, signed, event_type, event_id, raw_sha256, credentials, client, *, retry=False):
+def _prefetch_invoice_blocking_refund(attempt, fresh, signed, event_type, credentials, client):
+    """Fetch refund history before acquiring DB locks when the invoice is settleable."""
+    status, final, late = _valid_invoice_progression(fresh, signed, event_type)
+    if (
+        late
+        or status not in _PAID_STATUSES
+        or not final
+        or attempt.disposition in ("paid", *_REPLACEABLE)
+        or attempt.review_reason in _HARD_REVIEW
+    ):
+        return _UNSET
+    current = _current_attempt(attempt.env["paymos.attempt"], attempt.sale_order_id)
+    if attempt != current:
+        return _UNSET
+    try:
+        _coverage(fresh)
+        assert_native_attempt(attempt)
+        assert_accounting_ready(attempt.provider_id, attempt.transaction_id.currency_id)
+    except CheckoutError:
+        return _UNSET
+    return _blocking_refund(client, credentials, attempt, fresh["invoice_id"])
+
+
+def _queue_invoice(
+    attempt, fresh, signed, event_type, event_id, raw_sha256, credentials, client, *,
+    retry=False, blocking_refund=_UNSET,
+):
     try:
         target_state, reason, coverage = _invoice_observation(
-            attempt, fresh, signed, event_type, credentials, client,
+            attempt, fresh, signed, event_type, credentials, client, blocking_refund=blocking_refund,
         )
     except CheckoutError as error:
         if error.code.startswith("refund_") or error.code == "accounting_unavailable":
@@ -839,7 +1124,11 @@ def handle_webhook(env, raw, signature):
     data = event["data"]
     event_type = event["event_type"]
     withdrawal = event_type in _WITHDRAWAL_EVENTS
-    attempt = _webhook_attempt(env, data, withdrawal=withdrawal)
+    attempt, project_id, environment = _webhook_attempt(env, data, withdrawal=withdrawal)
+    if not attempt:
+        if _verify_project_webhook(env, project_id, environment, raw, signature):
+            return
+        raise WebhookError(401)
     try:
         credentials = credentials_for_attempt(attempt)
         verifier = _sdk_call(sdk.webhook_verifier, credentials)
@@ -851,47 +1140,92 @@ def handle_webhook(env, raw, signature):
             except CheckoutError:
                 raise WebhookError(400) from None
 
-        _attempt_lock(attempt)
-        transaction = attempt.transaction_id
-        if not transaction.try_lock_for_update(allow_referencing=True):
-            raise CheckoutError("checkout_busy")
         raw_sha256 = hashlib.sha256(raw).hexdigest()
-        if _existing_event(attempt, event["event_id"], raw_sha256):
+        existing = _event_marker(attempt, event["event_id"])
+        if existing:
+            if existing.attempt_id == attempt and hmac.compare_digest(existing.raw_sha256, raw_sha256):
+                return
+            _lock_attempt_transaction(attempt)
+            _existing_event(attempt, event["event_id"], raw_sha256)
             return
         if withdrawal:
-            result = transaction._paymos_process_withdrawal(event | {
+            result = attempt.transaction_id._paymos_process_withdrawal(event | {
                 "attempt_id": attempt.id, "raw_sha256": raw_sha256,
             })
             if result not in ("processed", "ignored"):
                 raise WebhookError(503)
             return
 
+        # Fetch authoritative API state before acquiring DB row locks.
         client = _sdk_call(sdk.make_client, credentials)
         fresh = _sdk_call(client.invoices.get, data["invoice_id"])
         check_invoice_binding(fresh, attempt, expected_invoice_id=data["invoice_id"])
+        try:
+            blocking = _prefetch_invoice_blocking_refund(attempt, fresh, data, event_type, credentials, client)
+        except CheckoutError as error:
+            if error.code.startswith("refund_"):
+                _lock_attempt_transaction(attempt)
+                attempt.invoice_id = fresh["invoice_id"]
+                _mark_review(attempt, error.code)
+            raise
+
+        _lock_attempt_transaction(attempt)
+        if _existing_event(attempt, event["event_id"], raw_sha256):
+            return
         _queue_invoice(
             attempt, fresh, data, event_type, event["event_id"], raw_sha256, credentials, client,
+            blocking_refund=blocking,
         )
     except CheckoutError as error:
         raise WebhookError(409 if error.code == "event_conflict" else 503) from None
 
 
-def validate_invoice_marker(marker):
+def fetch_invoice_marker_snapshot(marker):
+    """Fetch fresh invoice and refund snapshot outside DB row locks."""
+    attempt = marker.attempt_id
+    if (
+        attempt.review_reason in _HARD_REVIEW
+        or attempt.disposition in (*_REPLACEABLE, "paid")
+    ):
+        return None
+    credentials = credentials_for_attempt(attempt)
+    client = _sdk_call(sdk.make_client, credentials)
+    fresh = _sdk_call(client.invoices.get, marker.invoice_id)
+    check_invoice_binding(fresh, attempt, expected_invoice_id=marker.invoice_id)
+    blocking = _UNSET
+    if (
+        marker.target_state == "done"
+        and marker.provider_status in _PAID_STATUSES
+        and fresh.get("status") in _PAID_STATUSES
+        and fresh.get("is_final") is True
+        and fresh.get("paid_late_at") is None
+    ):
+        blocking = _blocking_refund(client, credentials, attempt, marker.invoice_id)
+    return fresh, blocking
+
+
+def validate_invoice_marker(marker, *, snapshot=_UNSET, locked=False):
     """Recheck an unconsumed exact marker before native settlement."""
     attempt = marker.attempt_id
-    _attempt_lock(attempt)
+    if snapshot is _UNSET:
+        snapshot = fetch_invoice_marker_snapshot(marker)
+    if not locked:
+        _lock_attempt_transaction(attempt)
     assert_native_attempt(attempt, check_order_amount=marker.target_state == "done")
     if (
         _current_attempt(attempt.env["paymos.attempt"], attempt.sale_order_id) != attempt
         or attempt.review_reason in _HARD_REVIEW
         or attempt.disposition in (*_REPLACEABLE, "paid")
+        or snapshot is None
     ):
         return False
-    credentials = credentials_for_attempt(attempt)
-    client = _sdk_call(sdk.make_client, credentials)
-    fresh = _sdk_call(client.invoices.get, marker.invoice_id)
-    check_invoice_binding(fresh, attempt, expected_invoice_id=marker.invoice_id)
-    if fresh.get("status") != marker.provider_status or fresh.get("is_final") is not True:
+    fresh, blocking = snapshot
+    fresh_status = fresh.get("status")
+    status_matches = (
+        fresh_status == marker.provider_status
+        or (marker.target_state == "done" and marker.provider_status == "paid" and fresh_status == "paid_over")
+    )
+    if not status_matches or fresh.get("is_final") is not True:
         raise CheckoutError("invoice_status_changed")
     if fresh.get("paid_late_at") is not None:
         _mark_review(attempt, "paid_late")
@@ -901,13 +1235,20 @@ def validate_invoice_marker(marker):
         return marker.provider_status in _CLOSED_STATUSES and _zero_paid(fresh)
     if marker.target_state != "done" or marker.provider_status not in _PAID_STATUSES:
         return False
-    if _coverage(fresh) != (
-        marker.token_currency, marker.token_network,
-        money.parse_decimal(marker.token_expected), money.parse_decimal(marker.token_paid),
+    fresh_token, fresh_network, fresh_expected, fresh_paid = _coverage(fresh)
+    marker_expected = money.parse_decimal(marker.token_expected)
+    marker_paid = money.parse_decimal(marker.token_paid)
+    if (
+        (fresh_token, fresh_network, fresh_expected) != (marker.token_currency, marker.token_network, marker_expected)
+        or (fresh_paid != marker_paid if fresh_status == marker.provider_status else fresh_paid < marker_paid)
     ):
         raise CheckoutError("invoice_status_changed")
     assert_accounting_ready(attempt.provider_id, attempt.transaction_id.currency_id)
-    if _blocking_refund(client, credentials, attempt, marker.invoice_id):
+    if blocking is _UNSET:
+        credentials = credentials_for_attempt(attempt)
+        client = _sdk_call(sdk.make_client, credentials)
+        blocking = _blocking_refund(client, credentials, attempt, marker.invoice_id)
+    if blocking:
         _mark_review(attempt, "external_full_refund")
         return False
     return True
@@ -917,13 +1258,18 @@ def reconcile_attempt(attempt):
     """Re-read a saved invoice through its generation and reuse the native queue."""
     if not attempt.invoice_id:
         return "deferred"
-    _attempt_lock(attempt)
-    if not attempt.transaction_id.try_lock_for_update(allow_referencing=True):
-        raise CheckoutError("checkout_busy")
     credentials = credentials_for_attempt(attempt)
     client = _sdk_call(sdk.make_client, credentials)
     fresh = _sdk_call(client.invoices.get, attempt.invoice_id)
     check_invoice_binding(fresh, attempt, expected_invoice_id=attempt.invoice_id)
+    try:
+        blocking = _prefetch_invoice_blocking_refund(attempt, fresh, None, None, credentials, client)
+    except CheckoutError as error:
+        if error.code.startswith("refund_"):
+            _lock_attempt_transaction(attempt)
+            _mark_review(attempt, error.code)
+        raise
+    _lock_attempt_transaction(attempt)
     token = fresh.get("payment")
     amounts = [token.get(key) for key in ("currency", "network", "expected", "paid")] if isinstance(token, dict) else []
     evidence = json.dumps([
@@ -932,6 +1278,55 @@ def reconcile_attempt(attempt):
     ], separators=(",", ":"))
     digest = hashlib.sha256(evidence.encode("utf-8")).hexdigest()
     marker = _queue_invoice(
-        attempt, fresh, None, None, f"reconcile_{digest}", digest, credentials, client, retry=True,
+        attempt, fresh, None, None, f"reconcile_{digest}", digest, credentials, client,
+        retry=True, blocking_refund=blocking,
     )
     return "observed" if marker.target_state == "observe" else "queued"
+
+
+def _marker_is_requeueable(marker):
+    if marker.consumed or marker.target_state not in ("done", "cancel"):
+        return False
+    transaction = marker.transaction_id
+    if not transaction or transaction.state in ("done", "cancel"):
+        return False
+    attempt = marker.attempt_id
+    if marker.kind == "invoice":
+        if (
+            attempt.disposition in ("paid", *_REPLACEABLE)
+            or attempt.review_reason in (*_HARD_REVIEW, "external_full_refund")
+        ):
+            return False
+    else:
+        operation = marker.env["paymos.refund"].sudo().browse(marker.refund_operation_id).exists()
+        if not operation or operation.state in (*refund._CLOSED_OPERATIONS, "review"):
+            return False
+    payload = {"paymos_event_id": marker.id}
+    return (
+        not _has_native_queue(transaction, payload)
+        and _errored_queue_count(transaction, payload) < refund.MAX_CHECKS
+    )
+
+
+def stranded_markers(env, *, limit=8):
+    """Return unconsumed markers whose native payment.data row errored or is missing."""
+    candidates = env["paymos.event"].sudo().search([
+        ("consumed", "=", False),
+        ("target_state", "in", ("done", "cancel")),
+    ], order="id", limit=limit * 4)
+    selected = env["paymos.event"]
+    for marker in candidates:
+        if _marker_is_requeueable(marker):
+            selected |= marker
+            if len(selected) >= limit:
+                break
+    return selected
+
+
+def requeue_marker(marker):
+    """Re-enqueue one stranded unconsumed marker under canonical locks."""
+    attempt = marker.attempt_id
+    child = marker.transaction_id if marker.kind == "refund" else None
+    refund._lock_refund(attempt, child)
+    if _marker_is_requeueable(marker):
+        marker.transaction_id._record({"paymos_event_id": marker.id})

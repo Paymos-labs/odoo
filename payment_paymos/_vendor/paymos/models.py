@@ -2,12 +2,24 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Sequence
-from typing import Literal, TypeAlias, TypedDict
+from typing import TYPE_CHECKING, Literal, TypeAlias, TypedDict
 
-if sys.version_info >= (3, 13):
+if TYPE_CHECKING:
+    if sys.version_info >= (3, 13):
+        from typing import ReadOnly
+    else:
+        from typing_extensions import ReadOnly
+elif sys.version_info >= (3, 13):
     from typing import ReadOnly
 else:
-    from typing_extensions import ReadOnly
+    try:
+        from typing_extensions import ReadOnly
+    except ImportError:  # pragma: no cover - optional runtime fallback for Python < 3.13 without typing-extensions
+        from typing import Annotated as _Annotated
+        from typing import TypeVar as _TypeVar
+
+        _ReadOnlyT = _TypeVar("_ReadOnlyT")
+        ReadOnly: TypeAlias = _Annotated[_ReadOnlyT, "ReadOnly"]
 
 InvoiceStatus: TypeAlias = Literal[
     "awaiting_client",

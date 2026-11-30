@@ -4,6 +4,99 @@
         <field name="support_refund">full_only</field>
     </record>
 
+    <record id="paymos_attempt_view_list" model="ir.ui.view">
+        <field name="name">paymos.attempt.list</field>
+        <field name="model">paymos.attempt</field>
+        <field name="arch" type="xml">
+            <list string="Paymos Payment Attempts" create="false" edit="false" delete="false">
+                <field name="external_order_id"/>
+                <field name="invoice_id"/>
+                <field name="environment"/>
+                <field name="generation"/>
+                <field name="amount"/>
+                <field name="currency"/>
+                <field name="disposition"/>
+                <field name="review_reason"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="paymos_attempt_view_form" model="ir.ui.view">
+        <field name="name">paymos.attempt.form</field>
+        <field name="model">paymos.attempt</field>
+        <field name="arch" type="xml">
+            <form string="Paymos Payment Attempt" create="false" edit="false" delete="false">
+                <sheet>
+                    <group>
+                        <group>
+                            <field name="sale_order_id"/>
+                            <field name="transaction_id"/>
+                            <field name="external_order_id"/>
+                            <field name="invoice_id"/>
+                            <field name="generation"/>
+                        </group>
+                        <group>
+                            <field name="environment"/>
+                            <field name="project_id"/>
+                            <field name="amount"/>
+                            <field name="currency"/>
+                            <field name="disposition"/>
+                            <field name="review_reason"/>
+                        </group>
+                    </group>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="paymos_refund_view_list" model="ir.ui.view">
+        <field name="name">paymos.refund.list</field>
+        <field name="model">paymos.refund</field>
+        <field name="arch" type="xml">
+            <list string="Paymos Refund Operations" create="false" edit="false" delete="false">
+                <field name="external_order_id"/>
+                <field name="withdrawal_id"/>
+                <field name="mode"/>
+                <field name="state"/>
+                <field name="token_amount"/>
+                <field name="token_currency"/>
+                <field name="token_network"/>
+                <field name="review_reason"/>
+                <field name="retry_count"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="paymos_refund_view_form" model="ir.ui.view">
+        <field name="name">paymos.refund.form</field>
+        <field name="model">paymos.refund</field>
+        <field name="arch" type="xml">
+            <form string="Paymos Refund Operation" create="false" edit="false" delete="false">
+                <sheet>
+                    <group>
+                        <group>
+                            <field name="attempt_id"/>
+                            <field name="parent_transaction_id"/>
+                            <field name="child_transaction_id"/>
+                            <field name="mode"/>
+                            <field name="external_order_id"/>
+                            <field name="withdrawal_id"/>
+                        </group>
+                        <group>
+                            <field name="state"/>
+                            <field name="review_reason"/>
+                            <field name="token_amount"/>
+                            <field name="token_currency"/>
+                            <field name="token_network"/>
+                            <field name="retry_count"/>
+                            <field name="retry_at"/>
+                        </group>
+                    </group>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
     <record id="paymos_payment_transaction_form" model="ir.ui.view">
         <field name="name">Paymos payment operations</field>
         <field name="model">payment.transaction</field>
@@ -12,11 +105,28 @@
             <header position="inside">
                 <field name="provider_code" invisible="True"/>
                 <field name="operation" invisible="True"/>
+                <field name="paymos_has_overpayment" invisible="True" groups="base.group_system"/>
                 <button name="action_paymos_refund_overpayment" type="object" string="Refund Paymos overpayment"
                         groups="base.group_system"
-                        invisible="provider_code != 'paymos' or state != 'done' or operation != 'online_redirect'"
+                        invisible="provider_code != 'paymos' or state != 'done' or operation != 'online_redirect' or not paymos_has_overpayment"
                         confirm="Request a refund of the Paymos overpayment to the original payer?"/>
             </header>
+            <sheet position="inside">
+                <group string="Paymos" invisible="provider_code != 'paymos'" groups="base.group_system">
+                    <group>
+                        <field name="paymos_attempt_disposition" readonly="True"/>
+                        <field name="paymos_attempt_review_reason" readonly="True" invisible="not paymos_attempt_review_reason"/>
+                        <button name="action_paymos_view_attempts" type="object" string="View Paymos attempt"
+                                class="btn-secondary"/>
+                    </group>
+                    <group>
+                        <field name="paymos_refund_state" readonly="True" invisible="not paymos_refund_state"/>
+                        <field name="paymos_refund_review_reason" readonly="True" invisible="not paymos_refund_review_reason"/>
+                        <button name="action_paymos_view_refunds" type="object" string="View Paymos refunds"
+                                class="btn-secondary" invisible="not paymos_refund_state"/>
+                    </group>
+                </group>
+            </sheet>
         </field>
     </record>
 

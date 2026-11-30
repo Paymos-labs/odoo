@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [1.2.5] - 2026-11-30
+
+- fix(plugins): harden all 12 CMS plugins, SDKs, and WordPress live CI gate to 10/10
+- chore: bundle Paymos Python SDK v1.7.3
+- chore: rebuild canonical CMS package
+
 ## [1.2.4] - 2026-11-29
 
 - chore: rebuild canonical CMS package

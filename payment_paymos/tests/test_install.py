@@ -95,7 +95,7 @@ class TestPaymosInstall(TransactionCase):
         for provider in self.provider_a | self.provider_b:
             self.assertEqual(provider.code, "paymos")
             self.assertEqual(provider._get_default_payment_method_codes(), {"paymos"})
-            self.assertFalse(provider.active)
+            self.assertTrue(provider.active)
             self.assertFalse(provider.is_live)
             self.assertFalse(provider.is_published)
             self.assertFalse(provider.paymos_active_connection_id)

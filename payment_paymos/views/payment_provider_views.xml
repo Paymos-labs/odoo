@@ -22,7 +22,7 @@
                                 invisible="paymos_connection_status != 'connected'"/>
                         <button name="action_paymos_use_live" type="object" string="Select Live"
                                 invisible="is_live or paymos_connection_status != 'connected'"
-                                confirm="Switch Paymos to Live credentials? Enable and publish the provider after verifying the change."/>
+                                confirm="Switch Paymos to Live credentials? Publish the provider after verifying the change."/>
                         <button name="action_paymos_use_sandbox" type="object" string="Select Sandbox"
                                 invisible="not is_live or paymos_connection_status != 'connected'"/>
                         <button name="action_paymos_disconnect" type="object" string="Disconnect"
@@ -30,7 +30,7 @@
                                 confirm="Disconnect Paymos from new checkouts? Existing payments remain linked for reconciliation."/>
                     </div>
                     <div class="text-muted" colspan="2">
-                        Enable and publish the provider after connecting to make Paymos available at checkout.
+                        Publish the provider after connecting to make Paymos available at checkout.
                     </div>
                 </group>
             </group>

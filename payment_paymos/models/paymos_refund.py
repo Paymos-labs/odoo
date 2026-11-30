@@ -1,12 +1,14 @@
+import logging
 import re
 from datetime import timedelta
 
 from odoo import api, fields, models
 from odoo.exceptions import UserError, ValidationError
 
-from ..services import refund
+from ..services import payment, refund
 
 
+_logger = logging.getLogger(__name__)
 _IMMUTABLE = {
     "company_id", "parent_transaction_id", "child_transaction_id", "attempt_id", "mode",
     "external_order_id",
@@ -81,6 +83,16 @@ class PaymosRefund(models.Model):
 
     def _paymos_defer(self, reason, *, state=None):
         self.ensure_one()
+        if not reason:
+            # Healthy in-flight observation (pending/queued): reset error budget so active
+            # refunds never trip MAX_CHECKS while waiting on blockchain confirmations.
+            self.write({
+                "retry_count": 0,
+                "retry_at": fields.Datetime.now() + timedelta(minutes=5),
+                "review_reason": False,
+                "state": state or self.state,
+            })
+            return
         count = self.retry_count + 1
         self.write({
             "retry_count": count,
@@ -101,16 +113,40 @@ class PaymosRefund(models.Model):
             ("paymos_reconcile_after", "<=", fields.Datetime.now()),
             ("paymos_reconcile_count", "<", refund.MAX_CHECKS),
         ], limit=refund.CRON_BATCH, order="paymos_reconcile_after, id")
+        stranded = payment.stranded_markers(self.env, limit=refund.CRON_BATCH)
 
-        cron._commit_progress(remaining=len(operations) + len(attempts))
+        cron._commit_progress(remaining=len(operations) + len(attempts) + len(stranded))
         for operation in operations:
-            with self.env.cr.savepoint():
-                refund.run_operation(operation)
+            try:
+                with self.env.cr.savepoint():
+                    refund.run_operation(operation)
+            except Exception as error:
+                _logger.error(
+                    "Paymos cron failed for refund operation %s (%s).",
+                    operation.id, type(error).__name__,
+                )
             if not cron._commit_progress(processed=1):
                 return
         for attempt in attempts:
-            with self.env.cr.savepoint():
-                refund.recover_invoice(attempt)
+            try:
+                with self.env.cr.savepoint():
+                    refund.recover_invoice(attempt)
+            except Exception as error:
+                _logger.error(
+                    "Paymos cron failed for attempt %s (%s).",
+                    attempt.id, type(error).__name__,
+                )
+            if not cron._commit_progress(processed=1):
+                return
+        for marker in stranded:
+            try:
+                with self.env.cr.savepoint():
+                    payment.requeue_marker(marker)
+            except Exception as error:
+                _logger.error(
+                    "Paymos cron failed while requeuing marker %s (%s).",
+                    marker.id, type(error).__name__,
+                )
             if not cron._commit_progress(processed=1):
                 return
 

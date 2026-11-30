@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from http.client import HTTPException
@@ -9,6 +10,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
+_logger = logging.getLogger(__name__)
 API_ORIGIN = "https://api.paymos.io"
 CHECKOUT_ORIGIN = "https://checkout.paymos.io"
 SDK_MAJOR = 1
@@ -16,15 +18,95 @@ MIN_SDK_VERSION = (1, 6, 0)
 _SDK_VERSION_RE = re.compile(rf"{SDK_MAJOR}\.(0|[1-9]\d*)\.(0|[1-9]\d*)", re.ASCII)
 HTTP_TIMEOUT = 8
 _API_MAX_RESPONSE = 1024 * 1024
-_SAFE_API_CODES = {
-    "forbidden",
-    "idempotency_conflict",
-    "invoice_not_found",
-    "not_sandbox",
-    "refund_not_found",
-    "refunds_disabled",
+_SAFE_API_CODES = frozenset({
+    # Field / validation / transport (ApiErrorCodes.cs)
+    "field_required",
+    "field_too_long",
+    "field_out_of_range",
+    "field_invalid_enum",
+    "query_parameter_unknown",
+    "pagination_cursor_invalid",
+    "field_invalid_format",
+    "field_email_invalid",
+    "field_url_invalid",
+    "field_plain_text_required",
+    "field_must_be_positive",
+    "field_percentage_out_of_range",
+    "amount_too_large",
+    "amount_too_many_decimals",
+    "malformed_request",
+    "route_not_found",
+    "method_not_allowed",
+    "payload_too_large",
+    "unsupported_media_type",
+    "validation_failed",
     "validation_error",
-}
+    # HTTP-status fallbacks
+    "not_found",
+    "conflict",
+    "concurrency_conflict",
+    "forbidden",
+    "gone",
+    "unavailable",
+    "internal_error",
+    "unauthorized",
+    "rate_limited",
+    # Auth / key capability
+    "payout_key_required",
+    "payment_key_required",
+    "authorization_missing",
+    "authorization_malformed",
+    "timestamp_missing",
+    "timestamp_expired",
+    "invalid_credentials",
+    "ip_not_allowed",
+    # Merchant / project / invoice domain
+    "merchant_suspended",
+    "merchant_not_active",
+    "outbound_frozen",
+    "insufficient_balance",
+    "whitelist_required",
+    "ip_allowlist_required",
+    "acceptance_disabled",
+    "exchange_rate_unavailable",
+    "deposit_amount_exceeds_limit",
+    "requested_amount_invalid",
+    "invoice_idempotency_conflict",
+    "idempotency_conflict",
+    "invoice_amount_below_minimum",
+    "invoice_amount_above_maximum",
+    "currency_not_enabled_for_project",
+    "invoice_not_found",
+    "project_not_found",
+    "project_state_invalid",
+    "invoice_terminal",
+    "invoice_deadline_passed",
+    "invoice_cannot_be_cancelled",
+    "not_sandbox",
+    "network_unavailable",
+    "payment_method_unavailable",
+    "no_available_collection_option",
+    # Refund & withdrawal domain
+    "refunds_not_enabled",
+    "refunds_disabled",
+    "refund_not_eligible",
+    "refund_no_overpayment",
+    "refund_sender_unknown",
+    "refund_window_expired",
+    "refund_network_unsupported",
+    "refund_in_flight",
+    "invoice_already_refunded",
+    "refund_source_inconsistent",
+    "refund_not_found",
+    "withdrawal_not_found",
+    "withdrawal_quota_exceeded",
+    "withdrawal_amount_exceeds_limit",
+    "withdrawal_amount_below_minimum",
+    "withdrawal_not_enabled",
+    "withdrawal_network_unavailable",
+    "withdrawal_cannot_be_cancelled",
+    "destination_address_invalid",
+})
 
 
 class PaymosTransportError(OSError):
@@ -85,7 +167,30 @@ def validate_checkout_url(value):
     return value
 
 
+def _set_response_timeout(response, remaining):
+    current = response
+    for _ in range(4):
+        sock = getattr(current, "_sock", None)
+        if sock is not None and hasattr(sock, "settimeout"):
+            sock.settimeout(remaining)
+            return
+        next_obj = getattr(current, "fp", None) or getattr(current, "raw", None)
+        if next_obj is None or next_obj is current:
+            return
+        current = next_obj
+
+
+def _build_http_response(response, chunks):
+    headers = getattr(response, "headers", None)
+    header = headers.get("Retry-After", "") if headers is not None else ""
+    retry_after = None
+    if len(header) <= 6 and header.isascii() and header.isdigit():
+        retry_after = min(60, int(header))
+    return HttpResponse(response.status, bytes(chunks), retry_after)
+
+
 def request_https(method, url, headers, body, timeout, *, origin, max_bytes):
+    exceeded = False
     try:
         trusted_url(url, origin)
         deadline = monotonic() + timeout
@@ -100,20 +205,37 @@ def request_https(method, url, headers, body, timeout, *, origin, max_bytes):
             if 300 <= response.status < 400:
                 return HttpResponse(response.status, b"")
             chunks = bytearray()
-            while monotonic() < deadline:
+            while True:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    if getattr(response, "length", None) == 0 or (
+                        callable(getattr(response, "isclosed", None)) and response.isclosed()
+                    ):
+                        return _build_http_response(response, chunks)
+                    if chunks:
+                        _set_response_timeout(response, 0.001)
+                        try:
+                            tail = response.read1(1)
+                        except TimeoutError:
+                            break
+                        if not tail:
+                            return _build_http_response(response, chunks)
+                    break
+                _set_response_timeout(response, remaining)
                 chunk = response.read1(min(8192, max_bytes + 1 - len(chunks)))
                 if not chunk:
-                    header = response.headers.get("Retry-After", "")
-                    retry_after = None
-                    if len(header) <= 6 and header.isascii() and header.isdigit():
-                        retry_after = min(60, int(header))
-                    return HttpResponse(response.status, bytes(chunks), retry_after)
+                    return _build_http_response(response, chunks)
                 chunks.extend(chunk)
                 if len(chunks) > max_bytes:
+                    exceeded = True
                     break
+                if getattr(response, "length", None) == 0:
+                    return _build_http_response(response, chunks)
     except (HTTPException, OSError, ValueError):
         raise PaymosTransportError("Paymos HTTPS request failed.") from None
-    raise PaymosTransportError("Paymos HTTPS response exceeded its limits.")
+    if exceeded:
+        raise PaymosTransportError("Paymos HTTPS response exceeded its limits.")
+    raise PaymosTransportError("Paymos HTTPS request timed out.")
 
 
 def is_supported_sdk_version(value):
@@ -128,7 +250,11 @@ def is_supported_sdk_version(value):
 def _vendor():
     try:
         vendor = import_module(".._vendor.paymos", package=__package__)
-    except ImportError:
+    except ImportError as error:
+        _logger.error(
+            "Failed to import bundled Paymos SDK (%s). On Python < 3.13, install typing-extensions from requirements.txt.",
+            error.name or type(error).__name__,
+        )
         raise PaymosSdkError("The bundled Paymos SDK is unavailable.") from None
     if not is_supported_sdk_version(getattr(vendor, "VERSION", None)):
         raise PaymosSdkError("The bundled Paymos SDK version does not match.")

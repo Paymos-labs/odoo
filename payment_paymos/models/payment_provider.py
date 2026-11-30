@@ -4,7 +4,7 @@ from odoo.exceptions import AccessError, UserError, ValidationError
 from odoo.http import request
 from odoo.orm.models import NO_ACCESS
 
-from ..services import connect
+from ..services import connect, money, payment
 
 
 class PaymentProvider(models.Model):
@@ -38,6 +38,14 @@ class PaymentProvider(models.Model):
             return {"paymos"}
         return super()._get_default_payment_method_codes()
 
+    def _get_supported_currencies(self):
+        supported_currencies = super()._get_supported_currencies()
+        if self.code == "paymos":
+            supported_currencies = supported_currencies.filtered(
+                lambda currency: currency.name in payment.SUPPORTED_CURRENCIES
+            )
+        return supported_currencies
+
     @api.depends("paymos_active_connection_id", "company_id", "code")
     @api.depends_context("uid", "allowed_company_ids")
     def _compute_paymos_connection_summary(self):
@@ -59,7 +67,7 @@ class PaymentProvider(models.Model):
             else None
         )
         return super().create([
-            dict(values, active=False, is_live=False, is_published=False)
+            dict(values, active=True, is_live=False, is_published=False)
             if values.get("code", default_code) == "paymos" else values
             for values in vals_list
         ])
@@ -68,7 +76,7 @@ class PaymentProvider(models.Model):
         values_list = super().copy_data(default)
         for provider, values in zip(self, values_list):
             if provider.code == "paymos" and values is not None:
-                values.update(active=False, is_live=False, is_published=False)
+                values.update(active=True, is_live=False, is_published=False)
                 values.pop("paymos_pending_envelope", None)
                 values.pop("paymos_active_connection_id", None)
         return values_list
@@ -95,13 +103,24 @@ class PaymentProvider(models.Model):
     def write(self, vals):
         native_flags = {"active", "is_published"} & vals.keys()
         identity = {"company_id", "code", "is_live"} & vals.keys()
-        if (native_flags or identity) and "payment_paymos" not in self.env.registry.uninstalling_modules:
+        uninstalling = "payment_paymos" in self.env.registry.uninstalling_modules
+        if (native_flags or identity) and not uninstalling:
             self.check_access("write")
             if identity:
                 self._paymos_check_identity_write(vals)
             if native_flags:
                 self._paymos_check_publication_write(vals, native_flags)
-        return super().write(vals)
+        result = super().write(vals)
+        if native_flags and not uninstalling:
+            paymos = self.sudo().filtered(lambda provider: provider.code == "paymos")
+            for provider in paymos:
+                desired_active = bool(provider.active and provider.is_published)
+                methods = provider.with_context(active_test=False).payment_method_ids.filtered(
+                    lambda method: method.code == "paymos" and method.active != desired_active
+                )
+                if methods:
+                    methods.write({"active": desired_active})
+        return result
 
     def _paymos_check_identity_write(self, vals):
         for provider in self:
@@ -126,12 +145,13 @@ class PaymentProvider(models.Model):
             changed._paymos_check_admin_access()
             if "paymos_active_connection_id" in vals:
                 changed.check_field_access(changed._fields["paymos_active_connection_id"], "write")
-        enabling = changed.filtered(lambda provider: any(
-            vals[field] and not provider[field] for field in native_flags
+        publishing = changed.filtered(lambda provider: (
+            bool(vals.get("is_published", provider.is_published))
+            and bool(vals.get("active", provider.active))
         ))
-        for provider in enabling.sudo():
+        for provider in publishing.sudo():
             if not provider._paymos_current_connection(vals):
-                raise UserError(self.env._("Connect Paymos to this website before enabling or publishing it."))
+                raise UserError(self.env._("Connect Paymos to this website before publishing it."))
 
     @api.ondelete(at_uninstall=False)
     def _unlink_except_paymos_connection(self):
@@ -178,15 +198,62 @@ class PaymentProvider(models.Model):
             return provider._paymos_current_connection()
         return provider.env["paymos.connection"]
 
-    @api.model
-    def _find_available_providers(self, company_id, *args, is_validation=False, report=None, **kwargs):
-        providers = super()._find_available_providers(
-            company_id, *args, is_validation=is_validation, report=report, **kwargs,
-        )
-        unavailable = providers.filtered(lambda provider: provider.code == "paymos" and (
+    def _paymos_is_checkout_available(
+        self, *, company_id, partner_id, amount, currency_id=None,
+        is_validation=False, sale_order_id=None, website_id=None, invoice_id=None,
+    ):
+        self.ensure_one()
+        if (
             is_validation
-            or provider.company_id.id != company_id
-            or not provider._paymos_checkout_connection()
+            or invoice_id
+            or self.company_id.id != company_id
+            or not self._paymos_checkout_connection()
+            or not sale_order_id
+        ):
+            return False
+        order = self.env["sale.order"].sudo().browse(sale_order_id).exists()
+        if (
+            not order
+            or order.state not in ("draft", "sent")
+            or order.company_id.id != company_id
+            or not order.website_id
+            or order.website_id.company_id.id != company_id
+            or (website_id and order.website_id.id != website_id)
+            or (self.website_id and self.website_id != order.website_id)
+            or order.partner_invoice_id.id != partner_id
+        ):
+            return False
+        currency = order.currency_id
+        if (
+            not currency
+            or not currency.active
+            or currency.name not in payment.SUPPORTED_CURRENCIES
+            or (currency_id and currency.id != currency_id)
+        ):
+            return False
+        try:
+            requested = money.native_amount(amount, currency)
+            total = money.native_amount(order.amount_total, currency)
+            paid = money.native_amount(order.amount_paid, currency, allow_zero=True)
+            if money.parse_decimal(requested) != money.remaining_amount(total, paid):
+                return False
+        except money.AmountError:
+            return False
+        return True
+
+    @api.model
+    def _find_available_providers(
+        self, company_id, partner_id, amount, currency_id=None, is_validation=False,
+        sale_order_id=None, website_id=None, report=None, **kwargs,
+    ):
+        providers = super()._find_available_providers(
+            company_id, partner_id, amount, currency_id=currency_id, is_validation=is_validation,
+            sale_order_id=sale_order_id, website_id=website_id, report=report, **kwargs,
+        )
+        unavailable = providers.filtered(lambda provider: provider.code == "paymos" and not provider._paymos_is_checkout_available(
+            company_id=company_id, partner_id=partner_id, amount=amount, currency_id=currency_id,
+            is_validation=is_validation, sale_order_id=sale_order_id, website_id=website_id,
+            invoice_id=kwargs.get("invoice_id"),
         ))
         payment_utils.add_to_report(
             report, unavailable, available=False, reason=self.env._("Paymos is unavailable for this checkout."),
@@ -209,17 +276,23 @@ class PaymentProvider(models.Model):
         if any(provider.code != "paymos" or provider.company_id not in companies for provider in self):
             raise AccessError(self.env._("This Paymos provider is outside your active companies."))
 
-    def _paymos_lock_for_admin(self):
+    def _paymos_admin_session(self):
         self.ensure_one()
         self._paymos_check_admin_access()
         if not request or request.session.uid != self.env.uid or not request.session.sid:
             raise AccessError(self.env._("Sign in to Odoo to manage the Paymos connection."))
+        return request.session.sid
 
-        session_id = request.session.sid
+    def _paymos_lock_provider(self):
+        self.ensure_one()
         provider = self.sudo().try_lock_for_update(allow_referencing=True)
         if not provider:
             raise UserError(self.env._("Paymos settings are being updated. Try again."))
-        return provider, session_id
+        return provider
+
+    def _paymos_lock_for_admin(self):
+        session_id = self._paymos_admin_session()
+        return self._paymos_lock_provider(), session_id
 
     def _paymos_device_binding(self, user_id, session_id):
         return connect.DeviceBinding(self.id, self.company_id.id, user_id, self._paymos_source_url(), session_id)
@@ -234,13 +307,19 @@ class PaymentProvider(models.Model):
         return UserError(self.env._("Paymos could not verify this connection. Start again."))
 
     def action_paymos_connect(self):
-        provider, session_id = self._paymos_lock_for_admin()
+        session_id = self._paymos_admin_session()
         try:
-            binding = provider._paymos_device_binding(self.env.uid, session_id)
+            binding = self.sudo()._paymos_device_binding(self.env.uid, session_id)
             challenge = connect.DeviceConnect().start(binding)
         except connect.ConnectError as error:
             raise self._paymos_connect_error(error) from None
 
+        provider = self._paymos_lock_provider()
+        try:
+            if provider._paymos_source_url() != binding.source_url:
+                raise connect.ConnectError("binding_mismatch")
+        except connect.ConnectError as error:
+            raise self._paymos_connect_error(error) from None
         provider.paymos_pending_envelope = challenge.envelope
         return {
             "type": "ir.actions.client",
@@ -256,14 +335,25 @@ class PaymentProvider(models.Model):
         }
 
     def action_paymos_poll(self, flow_id):
-        provider, session_id = self._paymos_lock_for_admin()
-        token = provider.paymos_pending_envelope
+        session_id = self._paymos_admin_session()
+        sudo_provider = self.sudo()
+        token = sudo_provider.paymos_pending_envelope
         if not token:
             return {"status": "expired"}
         try:
-            binding = provider._paymos_device_binding(self.env.uid, session_id)
+            binding = sudo_provider._paymos_device_binding(self.env.uid, session_id)
             result = connect.DeviceConnect().poll(binding, token, flow_id)
+        except connect.ConnectError as error:
+            raise self._paymos_connect_error(error) from None
+
+        provider = self._paymos_lock_provider()
+        provider.invalidate_recordset(["paymos_pending_envelope"])
+        if provider.paymos_pending_envelope != token:
+            return {"status": "expired"}
+        try:
             if result.status == "connected":
+                if provider._paymos_source_url() != binding.source_url:
+                    raise connect.ConnectError("binding_mismatch")
                 status = "connected" if provider._paymos_save_connection(
                     result.credentials, binding.source_url,
                 ) else "conflict"
@@ -309,7 +399,7 @@ class PaymentProvider(models.Model):
             "paymos_pending_envelope": False,
             "paymos_active_connection_id": connections.filtered(lambda row: row.environment == "sandbox").id,
             "is_live": False,
-            "active": False,
+            "active": True,
             "is_published": False,
         })
         return True
@@ -320,7 +410,7 @@ class PaymentProvider(models.Model):
             "paymos_pending_envelope": False,
             "paymos_active_connection_id": False,
             "is_live": False,
-            "active": False,
+            "active": True,
             "is_published": False,
         })
         return {"type": "ir.actions.client", "tag": "soft_reload"}
@@ -350,7 +440,7 @@ class PaymentProvider(models.Model):
             provider.write({
                 "paymos_active_connection_id": sibling.id,
                 "is_live": environment == "live",
-                "active": False,
+                "active": True,
                 "is_published": False,
             })
         return {"type": "ir.actions.client", "tag": "soft_reload"}

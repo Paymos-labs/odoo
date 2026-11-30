@@ -17,6 +17,7 @@ _FINAL = {"completed", "failed", "cancelled"}
 _IN_FLIGHT = {"created", "pending_review", "signed", "cancelling"}
 _CLOSED_OPERATIONS = ("completed", "failed", "cancelled")
 _MAX_EXTERNAL_ORDER_ID_UTF16_UNITS = 200
+_UNSET = object()
 
 
 class RefundSnapshotError(ValueError):
@@ -148,13 +149,26 @@ def _paid_below_expected(marker):
         return False
 
 
+def has_verified_overpayment(attempt):
+    if not attempt or not attempt.transaction_id or attempt.disposition != "paid":
+        return False
+    marker = attempt.env["paymos.event"].sudo().search([
+        ("attempt_id", "=", attempt.id),
+        ("transaction_id", "=", attempt.transaction_id.id),
+        ("kind", "=", "invoice"),
+        ("provider_status", "=", "paid_over"),
+        ("consumed", "=", True),
+    ], limit=1)
+    return bool(marker and attempt.transaction_id._paymos_marker_matches(marker))
+
+
 def request_operation(parent, mode, amount=None):
     """Create a durable local intent. This path never sends a financial API request."""
     attempt = parent._paymos_attempt()
     if not attempt or parent.state != "done" or attempt.disposition != "paid" or not attempt.invoice_id:
         raise payment.CheckoutError("refund_original_unverified")
     _lock_refund(attempt)
-    payment.assert_native_attempt(attempt)
+    payment.assert_native_attempt(attempt, check_order_amount=False)
     marker = _paid_marker(attempt)
     if mode == "full":
         try:
@@ -163,7 +177,9 @@ def request_operation(parent, mode, amount=None):
                 raise payment.CheckoutError("refund_full_only")
         except money.AmountError:
             raise payment.CheckoutError("refund_full_only") from None
-    elif mode != "overpayment" or marker.provider_status != "paid_over":
+    elif mode != "overpayment" or (
+        marker.provider_status != "paid_over" and not has_verified_overpayment(attempt)
+    ):
         raise payment.CheckoutError("refund_no_overpayment")
 
     operations = parent.env["paymos.refund"].sudo()
@@ -269,13 +285,25 @@ def _check_observation(operation, invoice, history, snapshot):
     return token, network, amount
 
 
-def _same_observation(signed, fresh):
+def _same_refund_identity(signed, fresh):
     # Destination and first_sender must match inside each representation. The signed
     # snapshot and GET may serialize an address differently on non-EVM networks.
     return all(signed.get(key) == fresh.get(key) for key in (
         "withdrawal_id", "invoice_id", "project_id", "is_test", "mode", "external_order_id",
-        "status", "is_final", "currency", "network",
+        "currency", "network",
     ))
+
+
+def _valid_refund_progression(event_type, signed, fresh):
+    if not _same_refund_identity(signed, fresh):
+        return False
+    if event_type == "withdrawal.completion_rewound":
+        return fresh["status"] in _IN_FLIGHT | _FINAL
+    if signed["status"] == fresh["status"] and signed["is_final"] is fresh["is_final"]:
+        return True
+    if signed["status"] in _IN_FLIGHT and signed["is_final"] is False:
+        return fresh["status"] in _IN_FLIGHT | _FINAL
+    return False
 
 
 def _decimal_string(amount):
@@ -341,7 +369,7 @@ def _check_local_operation(operation):
     attempt = operation.attempt_id
     if attempt.review_reason in payment._HARD_REVIEW:
         raise payment.CheckoutError("refund_needs_review")
-    payment.assert_native_attempt(attempt)
+    payment.assert_native_attempt(attempt, check_order_amount=False)
     _paid_marker(attempt)
     _assert_parent_accounted(attempt.transaction_id)
     if operation.child_transaction_id:
@@ -349,36 +377,41 @@ def _check_local_operation(operation):
 
 
 def _create_refund(client, operation):
-    """POST the intent. 400, 404, 409, 410 and 422 refuse this request for good: no refund exists.
+    """POST the intent. 400, 404, 409, 410, 422 and 503 refunds_not_enabled refuse for good.
 
-    401 and 403 point at a key being rotated or revoked; like 408, 429 and 5xx they stay on the
-    unknown-result retries.
+    401 and 403 point at a key being rotated or revoked; like 408, 429 and other 5xx they stay on
+    the unknown-result retries.
     """
     try:
         return client.refunds.create(
             invoice_id=operation.attempt_id.invoice_id, mode=operation.mode,
             external_order_id=operation.external_order_id,
         )
-    except sdk._vendor().ApiError as error:
-        if error.status in (400, 404, 409, 410, 422):
-            raise RefundSnapshotError(error.code or "refund_request_rejected") from None
+    except Exception as error:
+        if payment._is_vendor_error(error, "ApiError"):
+            if error.status in (400, 404, 409, 410, 422) or (
+                error.status == 503 and error.code == "refunds_not_enabled"
+            ):
+                raise RefundSnapshotError(error.code or "refund_request_rejected") from None
         raise
 
 
 def run_operation(operation):
-    """Process one committed intent. A retry can only use its original API tuple."""
+    """Process one committed intent. Never holds FOR UPDATE across outbound HTTPS."""
     if operation.state in (*_CLOSED_OPERATIONS, "review"):
         return
-    try:
-        _lock_refund(operation.attempt_id, operation.child_transaction_id)
-    except payment.CheckoutError:
-        return
+    attempt = operation.attempt_id
+    child = operation.child_transaction_id
+    confirmed_no_refund = False
     try:
         _check_local_operation(operation)
-        _credentials, client, invoice, history = _api_snapshot(operation.attempt_id)
+        confirmed_no_refund = not operation.withdrawal_id
+        _credentials, client, invoice, history = _api_snapshot(attempt)
         matching = [item for item in history if item["external_order_id"] == operation.external_order_id]
         if len(matching) > 1:
+            confirmed_no_refund = False
             raise RefundSnapshotError("refund_binding_mismatch")
+        confirmed_no_refund = not operation.withdrawal_id and not matching
         created = False
         if operation.withdrawal_id:
             snapshot = payment._sdk_call(client.refunds.get, operation.withdrawal_id)
@@ -397,27 +430,54 @@ def run_operation(operation):
             try:
                 snapshot = payment._sdk_call(_create_refund, client, operation)
                 created = True
+                confirmed_no_refund = False
             except payment.CheckoutError:
-                operation._paymos_defer("refund_result_unknown", state="unknown")
+                try:
+                    _lock_refund(attempt, child)
+                except payment.CheckoutError:
+                    return
+                if operation.state not in (*_CLOSED_OPERATIONS, "review"):
+                    operation._paymos_defer("refund_result_unknown", state="unknown")
                 return
 
         evidence = _check_observation(operation, invoice, history, snapshot)
+        if snapshot["status"] in _FINAL and created:
+            snapshot = payment._sdk_call(client.refunds.get, snapshot["withdrawal_id"])
+            evidence = _check_observation(operation, invoice, history, snapshot)
+
+        # Acquire canonical locks only after outbound HTTPS calls finish.
+        _lock_refund(attempt, child)
+        if operation.state in (*_CLOSED_OPERATIONS, "review"):
+            return
+        _check_local_operation(operation)
+        evidence = _check_observation(operation, invoice, history, snapshot)
         if snapshot["status"] in _FINAL:
-            if created:
-                snapshot = payment._sdk_call(client.refunds.get, snapshot["withdrawal_id"])
-                evidence = _check_observation(operation, invoice, history, snapshot)
-            if snapshot["status"] in _FINAL:
-                _terminal_observation(operation, snapshot, evidence)
-                return
+            _terminal_observation(operation, snapshot, evidence)
+            return
         _remember(operation, snapshot, evidence)
         operation._paymos_defer(False, state="pending")
     except RefundSnapshotError as error:
+        try:
+            _lock_refund(attempt, child)
+        except payment.CheckoutError:
+            return
+        if operation.state in (*_CLOSED_OPERATIONS, "review"):
+            return
         if str(error) == "refund_snapshot_invalid":
             operation._paymos_defer(str(error))
         else:
             operation.write({"state": "review", "review_reason": str(error)})
+            if confirmed_no_refund and child and hasattr(child, "_paymos_cancel_rejected_refund"):
+                child._paymos_cancel_rejected_refund()
     except payment.CheckoutError as error:
-        operation._paymos_defer(error.code)
+        if error.code == "checkout_busy":
+            return
+        try:
+            _lock_refund(attempt, child)
+        except payment.CheckoutError:
+            return
+        if operation.state not in (*_CLOSED_OPERATIONS, "review"):
+            operation._paymos_defer(error.code)
 
 
 def process_withdrawal(parent, event):
@@ -425,41 +485,50 @@ def process_withdrawal(parent, event):
     if not attempt or attempt.transaction_id != parent:
         return "ignored"
     data = event["data"]
+    event_type = event["event_type"]
     try:
         _refund_item(data, attempt, attempt.invoice_id)
         operation = parent.env["paymos.refund"].sudo().search([
             ("attempt_id", "=", attempt.id), ("mode", "=", data["mode"]),
             ("external_order_id", "=", data["external_order_id"]),
         ], limit=1)
-        with parent.env.cr.savepoint():
-            if not operation:
-                credentials = payment.credentials_for_attempt(attempt)
-                _requires_contract(credentials)
-                client = payment._sdk_call(sdk.make_client, credentials)
-                current = payment._sdk_call(client.refunds.get, data["withdrawal_id"])
-                _refund_item(current, attempt, attempt.invoice_id)
-                if not _same_observation(data, current):
-                    return "deferred"
-                if data["mode"] == "full" and data["status"] not in ("failed", "cancelled"):
-                    payment._mark_review(attempt, "external_full_refund")
-                return "ignored"
-
-            _lock_refund(attempt, operation.child_transaction_id)
-            _check_local_operation(operation)
-            _credentials, client, invoice, history = _api_snapshot(attempt)
+        if not operation:
+            credentials = payment.credentials_for_attempt(attempt)
+            _requires_contract(credentials)
+            client = payment._sdk_call(sdk.make_client, credentials)
             current = payment._sdk_call(client.refunds.get, data["withdrawal_id"])
             _refund_item(current, attempt, attempt.invoice_id)
-            if not _same_observation(data, current):
+            if not _valid_refund_progression(event_type, data, current):
                 return "deferred"
+            if current["mode"] == "full" and current["status"] not in ("failed", "cancelled"):
+                with parent.env.cr.savepoint():
+                    _lock_refund(attempt)
+                    payment._mark_review(attempt, "external_full_refund")
+            return "ignored"
+
+        # Fetch authoritative API snapshot outside DB row locks.
+        _check_local_operation(operation)
+        _credentials, client, invoice, history = _api_snapshot(attempt)
+        current = payment._sdk_call(client.refunds.get, data["withdrawal_id"])
+        _refund_item(current, attempt, attempt.invoice_id)
+        if not _valid_refund_progression(event_type, data, current):
+            return "deferred"
+
+        with parent.env.cr.savepoint():
+            _lock_refund(attempt, operation.child_transaction_id)
+            _check_local_operation(operation)
             evidence = _check_observation(operation, invoice, history, current)
             if _check_observation(operation, invoice, history, data) != evidence:
                 return "deferred"
-            if event["event_type"] == "withdrawal.completion_rewound" and operation.state == "completed":
-                if current["status"] not in _IN_FLIGHT:
-                    return "deferred"
-                _record_delivery(operation, current, evidence, "observe", event)
-                operation.review_reason = "refund_completion_rewound"
-                return "processed"
+            if event_type == "withdrawal.completion_rewound" and operation.state == "completed":
+                if current["status"] in _IN_FLIGHT:
+                    _record_delivery(operation, current, evidence, "observe", event)
+                    operation.review_reason = "refund_completion_rewound"
+                    return "processed"
+                if current["status"] == "completed":
+                    _record_delivery(operation, current, evidence, "observe", event)
+                    return "processed"
+                return "deferred"
             if operation.state in _CLOSED_OPERATIONS and current["status"] != operation.state:
                 return "ignored"
             if current["status"] in _FINAL:
@@ -473,19 +542,39 @@ def process_withdrawal(parent, event):
     return "processed"
 
 
-def validate_marker(child, marker):
+def fetch_refund_marker_snapshot(child, marker):
+    """Fetch authoritative invoice, history, and refund state outside DB locks."""
     operation = child.env["paymos.refund"].sudo().browse(marker.refund_operation_id).exists()
     if (
         not operation or operation.mode != "full" or operation.child_transaction_id != child
         or operation.attempt_id != marker.attempt_id or operation.external_order_id != marker.external_order_id
         or operation.withdrawal_id != marker.provider_reference or operation.state in _CLOSED_OPERATIONS
     ):
-        return False
-    _lock_refund(operation.attempt_id, child)
-    _check_local_operation(operation)
+        return None
     try:
         _credentials, client, invoice, history = _api_snapshot(operation.attempt_id)
         current = payment._sdk_call(client.refunds.get, operation.withdrawal_id)
+    except RefundSnapshotError as error:
+        raise payment.CheckoutError(str(error)) from None
+    return operation, invoice, history, current
+
+
+def validate_marker(child, marker, *, snapshot=_UNSET, locked=False):
+    if snapshot is _UNSET:
+        snapshot = fetch_refund_marker_snapshot(child, marker)
+    if snapshot is None:
+        return False
+    operation, invoice, history, current = snapshot
+    if not locked:
+        _lock_refund(operation.attempt_id, child)
+    if (
+        not operation.exists() or operation.mode != "full" or operation.child_transaction_id != child
+        or operation.attempt_id != marker.attempt_id or operation.external_order_id != marker.external_order_id
+        or operation.withdrawal_id != marker.provider_reference or operation.state in _CLOSED_OPERATIONS
+    ):
+        return False
+    _check_local_operation(operation)
+    try:
         token, network, amount = _check_observation(operation, invoice, history, current)
         if (
             current["status"] != marker.provider_status or current["status"] not in _FINAL
@@ -532,11 +621,9 @@ def postprocess_marker(child):
 
 
 def recover_invoice(attempt):
-    """Recover a missed callback or lost create response without ever creating an invoice."""
-    try:
-        _lock_refund(attempt)
-    except payment.CheckoutError:
-        return
+    """Recover a missed callback or lost create response without holding locks across HTTPS."""
+    reconcile_result = None
+    had_error = False
     try:
         if not attempt.invoice_id:
             credentials = payment.credentials_for_attempt(attempt)
@@ -555,11 +642,27 @@ def recover_invoice(attempt):
                     raise payment.CheckoutError("invoice_recovery_ambiguous")
                 invoice = payment._sdk_call(client.invoices.get, item["invoice_id"])
                 invoice_id = payment.check_invoice_binding(invoice, attempt, expected_invoice_id=item["invoice_id"])
-                attempt.invoice_id = invoice_id
+                payment._lock_attempt_transaction(attempt)
+                if not attempt.invoice_id:
+                    attempt.invoice_id = invoice_id
         if attempt.invoice_id:
-            payment.reconcile_attempt(attempt)
+            reconcile_result = payment.reconcile_attempt(attempt)
     except payment.CheckoutError:
-        pass
+        had_error = True
+
+    try:
+        payment._lock_attempt_transaction(attempt)
+    except payment.CheckoutError:
+        return
+    if not had_error and attempt.invoice_id and (
+        attempt.disposition == "open" or reconcile_result == "queued"
+    ):
+        # Healthy in-flight or queued attempt: keep polling cleanly without burning error budget.
+        attempt.write({
+            "paymos_reconcile_count": 0,
+            "paymos_reconcile_after": fields.Datetime.now() + timedelta(minutes=5),
+        })
+        return
     count = attempt.paymos_reconcile_count + 1
     attempt.write({
         "paymos_reconcile_count": count,

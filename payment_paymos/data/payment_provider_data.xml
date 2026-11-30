@@ -4,7 +4,7 @@
         <field name="name">Paymos</field>
         <field name="code">paymos</field>
         <field name="module_id" ref="base.module_payment_paymos"/>
-        <field name="active" eval="False"/>
+        <field name="active" eval="True"/>
         <field name="is_live" eval="False"/>
         <field name="is_published" eval="False"/>
     </record>

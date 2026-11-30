@@ -34,9 +34,20 @@ def native_amount(value, currency, *, allow_zero=False):
     else:
         amount = parse_decimal(value, allow_zero=allow_zero)
 
-    rounding = parse_decimal(format(Decimal(str(currency.rounding)), "f"))
-    places = currency.decimal_places
-    if not 0 <= places <= 28 or rounding.as_tuple().exponent < -places:
+    raw_rounding = getattr(currency, "rounding", None)
+    if (
+        isinstance(raw_rounding, bool)
+        or not isinstance(raw_rounding, (int, float))
+        or not math.isfinite(raw_rounding)
+        or raw_rounding <= 0
+    ):
+        raise AmountError("invalid_currency_rounding")
+    try:
+        rounding = parse_decimal(format(Decimal(str(raw_rounding)), "f")).normalize()
+    except AmountError:
+        raise AmountError("invalid_currency_rounding") from None
+    places = getattr(currency, "decimal_places", None)
+    if type(places) is not int or not 0 <= places <= 28 or rounding.as_tuple().exponent < -places:
         raise AmountError("invalid_currency_rounding")
     with localcontext() as context:
         context.prec = 64
