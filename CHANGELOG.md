@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [1.2.6] - 2026-11-30
+
+- chore: rebuild canonical CMS package
+
 ## [1.2.5] - 2026-11-30
 
 - fix(plugins): harden all 12 CMS plugins, SDKs, and WordPress live CI gate to 10/10
