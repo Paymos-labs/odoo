@@ -633,13 +633,17 @@ def _iterate(fetch: Callable[..., Any], max_pages: int, filters: dict[str, objec
     if not isinstance(max_pages, int) or max_pages < 1:
         raise ValueError("max_pages must be a positive integer.")
     cursor = filters.get("cursor")
+    seen_cursors: set[str] = set()
+    if isinstance(cursor, str) and cursor:
+        seen_cursors.add(cursor)
     for _ in range(max_pages):
         page = fetch(**filters)
         yield from page.get("items", [])
         next_cursor = page.get("next_cursor")
         if not next_cursor:
             return
-        if next_cursor == cursor:
+        if next_cursor in seen_cursors:
             raise PaymosError("Paymos API returned the same pagination cursor twice.")
+        seen_cursors.add(next_cursor)
         cursor = next_cursor
         filters["cursor"] = cursor
