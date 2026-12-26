@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [1.2.9] - 2026-12-26
+
+- fix(odoo): allow a full refund of a payment accepted slightly below its total
+
+### Fixed
+
+- A payment accepted within the underpayment tolerance can be refunded in full: Paymos returns the received amount, and the refund transaction reverses the order amount.
+
 ## [1.2.8] - 2026-12-26
 
 - chore: rebuild canonical CMS package

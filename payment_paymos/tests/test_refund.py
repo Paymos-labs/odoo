@@ -284,19 +284,19 @@ class TestPaymosRefund(HttpCase):
         self.assertEqual(parent.child_transaction_ids, child)
         self.client.refunds.create.assert_called_once()
 
-    def test_tolerance_payment_full_refund_is_refused_before_a_child_exists(self):
-        # CMSP-26: the server refunds no invoice accepted below its expected amount
-        # (RefundCore: gross < expected), so no refund transaction may wait for it.
+    def test_tolerance_payment_full_refund_returns_the_received_amount(self):
+        # The invoice is paid with 12.30 of 12.34: Odoo reverses the order amount, Paymos returns the received tokens.
         order, parent, attempt, invoice = self._prepared()
         invoice["payment"]["paid"] = "12.30"
         self.assertEqual(self._webhook(self._raw("evt_refund_tolerance", "invoice.paid", invoice)).status_code, 200)
         self._native_apply(parent)
         self.assertEqual((parent.state, attempt.disposition, order.state), ("done", "paid", "sale"))
-        with self.assertRaisesRegex(UserError, "Paymos could not authorize a refund"):
-            self._actor(parent).action_refund(amount_to_refund=12.34)
-        self.assertFalse(self._operation(attempt))
-        self.assertFalse(parent.child_transaction_ids)
-        self.client.refunds.create.assert_not_called()
+        child = self._actor(parent)._refund(12.34)
+        operation = self._operation(attempt)
+        self.client.refunds.create.return_value = self._snapshot(operation, status="created", amount="12.30")
+        refund.run_operation(operation)
+        self.assertEqual((operation.state, operation.token_amount, child.amount), ("pending", "12.3", -12.34))
+        self.client.refunds.create.assert_called_once()
 
     def test_definitive_refund_refusal_goes_to_review_and_cancels_child(self):
         # CMSP-26 + Bug #11: 400, 404, 409, 410, 422 and 503 refunds_not_enabled refuse for good
