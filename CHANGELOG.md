@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [1.2.8] - 2026-12-26
+
+- chore: rebuild canonical CMS package
+
 ## [1.2.7] - 2026-12-08
 
 - chore: bundle Paymos Python SDK v1.7.4
