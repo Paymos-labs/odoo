@@ -63,30 +63,19 @@ class PaymosController(http.Controller):
 
     @http.route(
         payment.WEBHOOK_URL, type="http", auth="public", methods=["POST"], csrf=False,
-        sitemap=False, max_content_length=payment.MAX_WEBHOOK_BYTES,
+        sitemap=False, max_content_length=payment.MAX_WEBHOOK_BYTES + 1,
     )
     def paymos_webhook(self):
         incoming = request.httprequest
         if incoming.mimetype != "application/json":
             return self._paymos_response(415, "")
         length = incoming.content_length
-        if length is None:
-            chunks = bytearray()
-            limit = payment.MAX_WEBHOOK_BYTES + 1
-            while len(chunks) < limit:
-                chunk = incoming.stream.read(limit - len(chunks))
-                if not chunk:
-                    break
-                chunks.extend(chunk)
-            raw = bytes(chunks)
-            if len(raw) > payment.MAX_WEBHOOK_BYTES:
-                return self._paymos_response(413, "")
-        else:
-            if length > payment.MAX_WEBHOOK_BYTES:
-                return self._paymos_response(413, "")
-            raw = incoming.get_data(cache=False, as_text=False, parse_form_data=False)
-            if len(raw) != length:
-                return self._paymos_response(400, "")
+        if length is not None and length > payment.MAX_WEBHOOK_BYTES:
+            return self._paymos_response(413, "")
+        # A chunked body has no length: the read stops at the route's limit, one byte past ours, and is refused as too big.
+        raw = incoming.get_data(cache=False, as_text=False, parse_form_data=False)
+        if length is not None and len(raw) != length:
+            return self._paymos_response(400, "")
         signature = incoming.headers.get("X-Webhook-Signature", "")
         try:
             payment.handle_webhook(request.env, raw, signature)

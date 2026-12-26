@@ -291,8 +291,9 @@ class TestPaymosRefund(HttpCase):
         self.assertEqual(self._webhook(self._raw("evt_refund_tolerance", "invoice.paid", invoice)).status_code, 200)
         self._native_apply(parent)
         self.assertEqual((parent.state, attempt.disposition, order.state), ("done", "paid", "sale"))
-        child = self._actor(parent)._refund(12.34)
+        self._actor(parent).action_refund(12.34)
         operation = self._operation(attempt)
+        child = operation.child_transaction_id
         self.client.refunds.create.return_value = self._snapshot(operation, status="created", amount="12.30")
         refund.run_operation(operation)
         self.assertEqual((operation.state, operation.token_amount, child.amount), ("pending", "12.3", -12.34))
@@ -319,8 +320,9 @@ class TestPaymosRefund(HttpCase):
         order.action_cancel()
         self.assertEqual(order.state, "cancel")
 
-        child = self._actor(parent)._refund(12.34)
+        self._actor(parent).action_refund(12.34)
         operation = self._operation(attempt)
+        child = operation.child_transaction_id
         created = self._snapshot(operation, status="created")
         completed = self._snapshot(operation, status="completed")
         self.client.refunds.get.return_value = completed

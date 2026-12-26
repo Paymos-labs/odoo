@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [1.2.10] - 2026-12-26
+
+- fix(odoo): list the order's products on the invoice, accept webhooks without Content-Length
+
+### Fixed
+
+- The invoice lists the order's products. Odoo 20 keeps the product name outside the order line's description, which is empty for a plain product, so such orders were always sent amount-only. The title is the product name without its internal reference.
+- A webhook delivered without a `Content-Length` header, as some reverse proxies forward it, is accepted instead of failing with a server error.
+
 ## [1.2.9] - 2026-12-26
 
 - fix(odoo): allow a full refund of a payment accepted slightly below its total

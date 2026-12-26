@@ -383,7 +383,11 @@ def _normalize_unit_amount(value, currency=None):
 
 
 def _normalize_product_line(line, currency):
-    title = _normalize_title(getattr(line, "name", None))
+    product = getattr(line, "product_id", None)
+    # Since Odoo 20 line.name is only the extra description, empty for a plain product.
+    title = _normalize_title(
+        product.with_context(display_default_code=False).display_name if product else getattr(line, "name", None)
+    )
     if title is None:
         return None
     quantity = _normalize_quantity(getattr(line, "product_uom_qty", None))
@@ -398,7 +402,6 @@ def _normalize_product_line(line, currency):
         "quantity": quantity,
         "unit_amount": unit_amount,
     }
-    product = getattr(line, "product_id", None)
     raw_description = getattr(line, "description_sale", None)
     if not isinstance(raw_description, str) and product:
         raw_description = getattr(product, "description_sale", None)

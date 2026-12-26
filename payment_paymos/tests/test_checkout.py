@@ -120,14 +120,14 @@ class TestPaymosCheckout(HttpCase):
         return self.url_open(payment.START_URL, data=values, allow_redirects=False)
 
     @staticmethod
-    def _invoice(attempt, **overrides):
+    def _invoice(attempt, invoice_id=_INVOICE_ID, **overrides):
         return {
-            "invoice_id": _INVOICE_ID,
+            "invoice_id": invoice_id,
             "project_id": _PROJECT,
             "status": "awaiting_payment",
             "is_final": False,
             "is_test": True,
-            "payment_url": _PAYMENT_URL,
+            "payment_url": f"https://checkout.paymos.io/invoice/{invoice_id}",
             "order": {
                 "external_id": attempt.external_order_id,
                 "amount": attempt.amount,
@@ -338,7 +338,8 @@ class TestPaymosCheckout(HttpCase):
 
     def test_single_and_multi_order_lines_use_client_request(self):
         described = self.env["product.product"].create({
-            "name": "Studio Pro",
+            "name": "<b>Studio</b> &amp; Pro",
+            "default_code": "SKU-1",
             "type": "service",
             "list_price": 24.50,
             "description_sale": "<p>Access\r\n&amp; Updates</p><br />Month 1 &nbsp;",
@@ -351,7 +352,7 @@ class TestPaymosCheckout(HttpCase):
         single_lines = [
             {
                 "product_id": described.id,
-                "name": "  <b>Studio</b> &amp; Pro\x00  ",
+                "name": "Engraving: Ann",
                 "product_uom_qty": 2,
                 "price_unit": 24.50,
                 "tax_ids": [Command.clear()],
@@ -396,7 +397,7 @@ class TestPaymosCheckout(HttpCase):
                 "title": "Studio & Pro",
                 "quantity": 2,
                 "unit_amount": "24.50",
-                "description": "Access\n& Updates\nMonth 1",
+                "description": "Access\n& Updates\n\nMonth 1",
             }]
             self.assertEqual(
                 single_attempt.products_json,
@@ -420,14 +421,12 @@ class TestPaymosCheckout(HttpCase):
         multi_order = self._custom_order([
             {
                 "product_id": described.id,
-                "name": "Studio Pro",
                 "product_uom_qty": 2,
                 "price_unit": 24.50,
                 "tax_ids": [Command.clear()],
             },
             {
                 "product_id": minimal.id,
-                "name": "Priority Support",
                 "product_uom_qty": 1,
                 "price_unit": 12.00,
                 "tax_ids": [Command.clear()],
@@ -462,10 +461,10 @@ class TestPaymosCheckout(HttpCase):
                 "currency": "EUR",
                 "products": [
                     {
-                        "title": "Studio Pro",
+                        "title": "Studio & Pro",
                         "quantity": 2,
                         "unit_amount": "24.50",
-                        "description": "Access\n& Updates\nMonth 1",
+                        "description": "Access\n& Updates\n\nMonth 1",
                     },
                     {
                         "title": "Priority Support",
@@ -480,14 +479,12 @@ class TestPaymosCheckout(HttpCase):
         order = self._custom_order([
             {
                 "product_id": self.product.id,
-                "name": "Whole item",
                 "product_uom_qty": 1,
                 "price_unit": 10.00,
                 "tax_ids": [Command.clear()],
             },
             {
                 "product_id": self.product.id,
-                "name": "Fractional item",
                 "product_uom_qty": 1.5,
                 "price_unit": 10.00,
                 "tax_ids": [Command.clear()],
@@ -550,7 +547,7 @@ class TestPaymosCheckout(HttpCase):
                 self.assertEqual(draft_attempt.products_json, draft_raw)
         with self.assertRaises(UserError):
             draft_attempt.write({"products_json": "[]"})
-        draft_order.order_line[0].name = "Changed before first POST"
+        draft_order.order_line[0].product_id.name = "Changed before first POST"
         repeat_draft = self._transaction(draft_order)
         superseded_form = self._render(repeat_draft)
         self.assertEqual(superseded_form["tx_id"], str(repeat_draft.id))
@@ -558,7 +555,7 @@ class TestPaymosCheckout(HttpCase):
         self.assertEqual(self._start(draft_form).status_code, 409)
 
         quoted = self.env["product.product"].create({
-            "name": "Quoted Item",
+            "name": 'Canvas "Blue" \\ Edition 🚀',
             "type": "service",
             "list_price": 12.34,
             "description_sale": 'Quote "A" \\ B\nЮникод 🚀',
@@ -566,14 +563,12 @@ class TestPaymosCheckout(HttpCase):
         order = self._custom_order([
             {
                 "product_id": quoted.id,
-                "name": 'Canvas "Blue" \\ Edition 🚀',
                 "product_uom_qty": 1,
                 "price_unit": 12.34,
                 "tax_ids": [Command.clear()],
             },
             {
                 "product_id": self.product.id,
-                "name": "Zero fee add-on",
                 "product_uom_qty": 1,
                 "price_unit": 0.0,
                 "tax_ids": [Command.clear()],
@@ -619,7 +614,7 @@ class TestPaymosCheckout(HttpCase):
             self.assertEqual(tx.state, "pending")
             self.assertFalse(attempt.invoice_id)
 
-            order.order_line[0].name = "Changed after timeout"
+            quoted.name = "Changed after timeout"
             quoted.description_sale = "Changed product description"
             repeat = self._transaction(order, amount=12.34)
             repeat_form = self._render(repeat)

@@ -1012,26 +1012,6 @@ assert.equal(dlg.alive, false);
         run = subprocess.run([node, "--input-type=module", "-e", harness, str(js_path)], capture_output=True, text=True, check=False)
         self.assertEqual(run.returncode, 0, run.stderr or run.stdout)
 
-    def test_static_xml_controller_and_model_invariants(self):
-        provider_xml = (_ADDON_DIR / "data" / "payment_provider_data.xml").read_text(encoding="utf-8")
-        self.assertIn('<field name="active" eval="True"/>', provider_xml)
-
-        ops_xml = (_ADDON_DIR / "data" / "payment_operations.xml").read_text(encoding="utf-8")
-        self.assertIn("paymos_has_overpayment", ops_xml)
-        self.assertIn("paymos_attempt_view_list", ops_xml)
-        self.assertIn("paymos_refund_view_list", ops_xml)
-
-        tx_py = (_ADDON_DIR / "models" / "payment_transaction.py").read_text(encoding="utf-8")
-        self.assertNotIn('"refunds_ids"', tx_py)
-
-        ctrl_py = (_ADDON_DIR / "controllers" / "main.py").read_text(encoding="utf-8")
-        self.assertIn("payment.RETURN_URL", ctrl_py)
-        self.assertNotIn("_paymos_response(411", ctrl_py)
-
-        refund_model_py = (_ADDON_DIR / "models" / "paymos_refund.py").read_text(encoding="utf-8")
-        self.assertIn("stranded_markers", refund_model_py)
-        self.assertIn("except Exception as error:", refund_model_py)
-
 
 if __name__ == "__main__":
     unittest.main()

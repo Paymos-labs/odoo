@@ -521,13 +521,13 @@ class TestPaymosWebhook(HttpCase):
         for label, ref in valid_refs.items():
             for mode, status in (("full", "failed"), ("full", "cancelled"), ("overpayment", "completed")):
                 with self.subTest(label=label, mode=mode, status=status):
-                    order, tx, attempt = self._attempt()
-                    invoice = self._invoice(attempt)
+                    _order, tx, attempt = self._attempt()
+                    invoice = self._invoice(attempt, invoice_id=f"inv_{label}_{mode}_{status}")
                     self.client.invoices.get.return_value = invoice
                     self.client.refunds.list.return_value = {
                         "items": [{
                             "withdrawal_id": "wdr_nonblocking1", "external_order_id": ref,
-                            "invoice_id": _INVOICE_ID, "project_id": _PROJECT, "is_test": True,
+                            "invoice_id": invoice["invoice_id"], "project_id": _PROJECT, "is_test": True,
                             "type": "refund", "mode": mode, "status": status, "is_final": True,
                         }],
                         "next_cursor": None,
@@ -539,12 +539,12 @@ class TestPaymosWebhook(HttpCase):
         for blocking_status, is_final in (("pending_review", False), ("completed", True)):
             with self.subTest(blocking_status=blocking_status):
                 _order, tx, attempt = self._attempt()
-                invoice = self._invoice(attempt)
+                invoice = self._invoice(attempt, invoice_id=f"inv_block_{blocking_status}")
                 self.client.invoices.get.return_value = invoice
                 self.client.refunds.list.return_value = {
                     "items": [{
                         "withdrawal_id": "wdr_blocking1", "external_order_id": valid_refs["cyrillic_200"],
-                        "invoice_id": _INVOICE_ID, "project_id": _PROJECT, "is_test": True,
+                        "invoice_id": invoice["invoice_id"], "project_id": _PROJECT, "is_test": True,
                         "type": "refund", "mode": "full", "status": blocking_status, "is_final": is_final,
                     }],
                     "next_cursor": None,
@@ -561,12 +561,12 @@ class TestPaymosWebhook(HttpCase):
         ):
             with self.subTest(too_long=label):
                 _order, tx, attempt = self._attempt()
-                invoice = self._invoice(attempt)
+                invoice = self._invoice(attempt, invoice_id=f"inv_long_{label}")
                 self.client.invoices.get.return_value = invoice
                 self.client.refunds.list.return_value = {
                     "items": [{
                         "withdrawal_id": "wdr_toolong1", "external_order_id": too_long,
-                        "invoice_id": _INVOICE_ID, "project_id": _PROJECT, "is_test": True,
+                        "invoice_id": invoice["invoice_id"], "project_id": _PROJECT, "is_test": True,
                         "type": "refund", "mode": "full", "status": "failed", "is_final": True,
                     }],
                     "next_cursor": None,
