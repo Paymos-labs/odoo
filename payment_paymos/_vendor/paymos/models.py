@@ -330,6 +330,122 @@ class Balance(TypedDict):
     available: str
 
 
+class CatalogItemRequired(TypedDict):
+    currency: str
+    network: str
+    chain_id: int
+    token_decimals: int
+    withdrawal_amount_precision: int
+    deposit_status: str
+    withdrawal_status: str
+
+
+class CatalogItem(CatalogItemRequired, total=False):
+    contract_address: str | None
+    min_deposit: str | None
+    min_withdrawal: str | None
+
+
+class Catalog(TypedDict):
+    min_invoice_usd: str
+    max_invoice_usd: str
+    fiat_currencies: list[str]
+    items: list[CatalogItem]
+
+
+class RateItem(TypedDict):
+    currency: str
+    fiat: str
+    rate: str
+    as_of: int
+
+
+class Rates(TypedDict):
+    items: list[RateItem]
+
+
+class ProjectPaymentMethodItemRequired(TypedDict):
+    currency: str
+    network: str
+    chain_id: int
+    token_decimals: int
+    status: str
+
+
+class ProjectPaymentMethodItem(ProjectPaymentMethodItemRequired, total=False):
+    contract_address: str | None
+    min_deposit: str | None
+
+
+class ProjectPaymentMethodsRequired(TypedDict):
+    project_id: str
+    is_test: bool
+    min_invoice_usd: str
+    max_invoice_usd: str
+    customer_fee_percent: int
+    payment_window_seconds: int
+    fiat_currencies: list[str]
+    items: list[ProjectPaymentMethodItem]
+
+
+class ProjectPaymentMethods(ProjectPaymentMethodsRequired, total=False):
+    max_deposit_usd: str | None
+
+
+class WithdrawalOptionItemRequired(TypedDict):
+    currency: str
+    network: str
+    chain_id: int
+    token_decimals: int
+    withdrawal_amount_precision: int
+    status: str
+
+
+class WithdrawalOptionItem(WithdrawalOptionItemRequired, total=False):
+    min_amount: str | None
+    fee: str | None
+    cold_destination_fee: str | None
+
+
+class WithdrawalLimitsRequired(TypedDict):
+    whitelist_required: bool
+
+
+class WithdrawalLimits(WithdrawalLimitsRequired, total=False):
+    max_amount_usd: str | None
+    max_active: int | None
+    free_slots: int | None
+
+
+class WithdrawalOptions(TypedDict):
+    is_test: bool
+    items: list[WithdrawalOptionItem]
+    limits: WithdrawalLimits
+
+
+class WithdrawalEstimateRequired(TypedDict):
+    currency: str
+    network: str
+    token_decimals: int
+    withdrawal_amount_precision: int
+    min_amount: str
+    fee: str
+    destination_state: str
+    priced_blind: bool
+    binding: bool
+    estimated_at: int
+    available_balance: str
+    blockers: list[str]
+
+
+class WithdrawalEstimate(WithdrawalEstimateRequired, total=False):
+    cold_destination_fee: str | None
+    amount: str | None
+    recipient_amount: str | None
+    total_debit: str | None
+    sufficient_balance: bool | None
+
+
 class ServerTime(TypedDict):
     server_time: int
 

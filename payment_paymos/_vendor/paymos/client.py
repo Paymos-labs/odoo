@@ -14,6 +14,7 @@ from urllib.request import BaseHandler, HTTPRedirectHandler, OpenerDirector, Req
 from .errors import ConfigurationError, PaymosError, api_error
 from .models import (
     Balance,
+    Catalog,
     Invoice,
     InvoiceListItem,
     InvoicePage,
@@ -24,12 +25,16 @@ from .models import (
     PaymentChannelDepositFeedPage,
     PaymentChannelPage,
     PaymentChannelStatus,
+    ProjectPaymentMethods,
+    Rates,
     Refund,
     RefundMode,
     RefundPage,
     ServerTime,
     SimulateDepositStage,
     Withdrawal,
+    WithdrawalEstimate,
+    WithdrawalOptions,
     WithdrawalPage,
     WithdrawalStatus,
 )
@@ -136,22 +141,36 @@ class Paymos:
         self.payment_channel_deposits = PaymentChannelDeposits(self)
         self.balances = Balances(self)
         self.system = System(self)
+        self.catalog = CatalogResource(self)
+        self.rates = RatesResource(self)
+        self.projects = Projects(self)
 
-    def request(self, method: str, path: str, payload: Mapping[str, Any] | None = None, query: str = "") -> Any:
+    def request(
+        self,
+        method: str,
+        path: str,
+        payload: Mapping[str, Any] | None = None,
+        query: str = "",
+        *,
+        authenticated: bool = True,
+    ) -> Any:
         body_text = "" if payload is None else json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
         body = body_text.encode("utf-8") if body_text else None
         url = self.base_url + path + query
         for attempt in range(self.max_retries + 1):
-            timestamp = str(int(self.clock()))
-            headers = {
-                "Authorization": authorization_header(
-                    self.api_key, self.api_secret, timestamp, method, path, query, body_text
-                ),
-                "X-Request-Timestamp": timestamp,
-                "Content-Type": "application/json",
+            headers: dict[str, str] = {
                 "Accept": "application/json",
                 "User-Agent": f"paymos-python/{VERSION}",
             }
+            if authenticated:
+                timestamp = str(int(self.clock()))
+                headers["Authorization"] = authorization_header(
+                    self.api_key, self.api_secret, timestamp, method, path, query, body_text
+                )
+                headers["X-Request-Timestamp"] = timestamp
+                headers["Content-Type"] = "application/json"
+            elif body is not None:
+                headers["Content-Type"] = "application/json"
             try:
                 response = self.transport(method, url, headers, body, self.timeout)
             except (OSError, URLError) as error:
@@ -290,6 +309,27 @@ class Withdrawals:
     def __init__(self, client: Paymos):
         self.client = client
 
+    def options(self) -> WithdrawalOptions:
+        return cast(WithdrawalOptions, self.client.request("GET", "/v1/withdrawals/options"))
+
+    def estimate(
+        self,
+        *,
+        currency: str,
+        network: str,
+        destination_address: str | None = None,
+        amount: str | None = None,
+    ) -> WithdrawalEstimate:
+        if amount is not None and not isinstance(amount, str):
+            raise TypeError("amount must be a decimal string.")
+        payload: dict[str, object] = {
+            "currency": currency,
+            "network": network,
+        }
+        _optional(payload, "destination_address", destination_address)
+        _optional(payload, "amount", amount)
+        return cast(WithdrawalEstimate, self.client.request("POST", "/v1/withdrawals/estimate", payload))
+
     def create(
         self,
         *,
@@ -298,21 +338,19 @@ class Withdrawals:
         currency: str,
         amount: str,
         external_order_id: str,
+        max_fee: str | None = None,
     ) -> Withdrawal:
-        return cast(
-            Withdrawal,
-            self.client.request(
-                "POST",
-                "/v1/withdrawals",
-                {
-                    "destination_address": destination_address,
-                    "network": network,
-                    "currency": currency,
-                    "amount": amount,
-                    "external_order_id": external_order_id,
-                },
-            ),
-        )
+        if max_fee is not None and not isinstance(max_fee, str):
+            raise TypeError("max_fee must be a decimal string.")
+        payload: dict[str, object] = {
+            "destination_address": destination_address,
+            "network": network,
+            "currency": currency,
+            "amount": amount,
+            "external_order_id": external_order_id,
+        }
+        _optional(payload, "max_fee", max_fee)
+        return cast(Withdrawal, self.client.request("POST", "/v1/withdrawals", payload))
 
     def get(self, withdrawal_id: str) -> Withdrawal:
         return cast(Withdrawal, self.client.request("GET", f"/v1/withdrawals/{encode_path_segment(withdrawal_id)}"))
@@ -603,6 +641,42 @@ class System:
 
     def time(self) -> ServerTime:
         return cast(ServerTime, self.client.request("GET", "/v1/time"))
+
+
+class CatalogResource:
+    def __init__(self, client: Paymos):
+        self.client = client
+
+    def get(self) -> Catalog:
+        """Fetch the public asset catalog anonymously (no Authorization or X-Request-Timestamp headers)."""
+        return cast(Catalog, self.client.request("GET", "/v1/catalog", authenticated=False))
+
+
+class RatesResource:
+    def __init__(self, client: Paymos):
+        self.client = client
+
+    def get(
+        self,
+        *,
+        currency: str | Sequence[str] | None = None,
+        fiat: str | Sequence[str] | None = None,
+    ) -> Rates:
+        filters = _filters(currency=currency, fiat=fiat)
+        return cast(Rates, self.client.request("GET", "/v1/rates", query=build_query(filters)))
+
+
+class Projects:
+    def __init__(self, client: Paymos):
+        self.client = client
+
+    def payment_methods(self, project_id: str) -> ProjectPaymentMethods:
+        if not isinstance(project_id, str) or not project_id.strip():
+            raise ValueError("project_id must be a non-empty string.")
+        return cast(
+            ProjectPaymentMethods,
+            self.client.request("GET", f"/v1/projects/{encode_path_segment(project_id)}/payment-methods"),
+        )
 
 
 def _optional(target: dict[str, object], key: str, value: object | None) -> None:

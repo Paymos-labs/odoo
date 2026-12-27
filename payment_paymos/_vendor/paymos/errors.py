@@ -57,6 +57,28 @@ class ApiError(PaymosError):
         return ""
 
     @property
+    def actual_fee(self) -> str | None:
+        value = (self.problem or {}).get("actual_fee")
+        return value if isinstance(value, str) else None
+
+    @property
+    def max_fee(self) -> str | None:
+        value = (self.problem or {}).get("max_fee")
+        return value if isinstance(value, str) else None
+
+    @property
+    def existing_withdrawal_id(self) -> str | None:
+        value = (self.problem or {}).get("existing_withdrawal_id")
+        return value if isinstance(value, str) else None
+
+    @property
+    def conflicting_fields(self) -> list[str]:
+        value = (self.problem or {}).get("conflicting_fields")
+        if not isinstance(value, list):
+            return []
+        return [item for item in value if isinstance(item, str)]
+
+    @property
     def retry_after_seconds(self) -> int | None:
         value = self.headers.get("retry-after")
         if not value:

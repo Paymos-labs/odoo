@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [1.2.11] - 2026-12-27
+
+- chore: bundle Paymos Python SDK v1.8.0
+
 ## [1.2.10] - 2026-12-26
 
 - fix(odoo): list the order's products on the invoice, accept webhooks without Content-Length
