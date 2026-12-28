@@ -614,6 +614,7 @@ class CheckoutWebhookRefundStandaloneTests(unittest.TestCase):
         website = env.register(_Record(id=4, company_id=company))
         provider = env.register(_Record(
             id=10, env=env, _table="payment_provider", company_id=company, website_id=_RecordSet(), journal_id=None,
+            paymos_active_connection_id=_RecordSet(), is_live=False,
         ))
         method = env.register(_Record(
             id=11, code="paymos", payment_type="inbound", provider_id=provider, active=True,
@@ -640,6 +641,8 @@ class CheckoutWebhookRefundStandaloneTests(unittest.TestCase):
             project_id="prj_unit",
             credentials_envelope=self.connect.seal_credentials(creds, **binding),
         ))
+        provider.paymos_active_connection_id = connection
+        provider.is_live = False
         provider._paymos_checkout_connection = lambda: connection
 
         order = env.register(_Record(
@@ -897,6 +900,180 @@ class CheckoutWebhookRefundStandaloneTests(unittest.TestCase):
         self.assertEqual(result, "processed")
         self.assertEqual(over_op.state, "completed")
         self.assertEqual(len(order.messages), 1)
+
+    def test_environment_isolation_sandbox_in_live_live_in_sandbox_and_disconnect(self):
+        env, provider, sbx_conn, order, tx = self._build_env()
+        attempt = self.payment.prepare_attempt(tx)
+        tx._attempt = attempt
+        tx._paymos_mark_checkout_pending()
+        attempt.invoice_id = "inv_sbx_iso1"
+        attempt.disposition = "open"
+
+        live_creds = self.connect.Credentials(
+            "prj_unit", "live", "pk_live_unit", "sk_live_unit", "whsec_live_unit",
+            ("invoice_refunds_v1",), 1, True,
+        )
+        binding = {
+            "provider_id": provider.id, "company_id": tx.company_id.id,
+            "generation": 1, "source_url": "https://odoo-unit.example",
+        }
+        live_conn = env["paymos.connection"].create(dict(
+            binding,
+            environment="live",
+            project_id="prj_unit",
+            credentials_envelope=self.connect.seal_credentials(live_creds, **binding),
+        ))
+
+        # Active sandbox matches
+        self.assertTrue(self.payment.is_attempt_active_environment(attempt))
+        self.payment.assert_native_attempt(attempt)
+
+        # Non-bool is_live fails closed
+        for bad_live in (None, 0, 1, "sandbox"):
+            provider.is_live = bad_live
+            self.assertFalse(self.payment.is_attempt_active_environment(attempt))
+        provider.is_live = False
+
+        # 1. Switch provider to LIVE -> sandbox attempt becomes inactive
+        provider.paymos_active_connection_id = live_conn
+        provider.is_live = True
+        self.assertFalse(self.payment.is_attempt_active_environment(attempt))
+        with self.assertRaisesRegex(self.payment.CheckoutError, "^environment_mismatch$"):
+            self.payment.assert_native_attempt(attempt)
+        # Explicit opt-out for already-paid refund checks passes native binding check
+        self.payment.assert_native_attempt(attempt, require_active_environment=False)
+
+        client = SimpleNamespace(invoices=Mock(), refunds=Mock())
+        paid_sbx = {
+            "invoice_id": "inv_sbx_iso1", "project_id": "prj_unit", "is_test": True,
+            "status": "paid", "is_final": True,
+            "order": {"external_id": attempt.external_order_id, "amount": "12.34", "currency": "EUR"},
+            "payment": {"currency": "USDC", "network": "ERC20", "expected": "12.34", "paid": "12.34"},
+        }
+        raw_sbx = json.dumps({
+            "event_id": "evt_sbx_in_live_1", "event_type": "invoice.paid", "version": 1,
+            "occurred_at": 1700000100, "data": paid_sbx,
+        }).encode("utf-8")
+        with (
+            patch.object(self.sdk, "make_client", return_value=client),
+            patch.object(self.sdk, "webhook_verifier", side_effect=lambda c: _HmacVerifier(c.webhook_secret)),
+        ):
+            self.payment.handle_webhook(env, raw_sbx, self._sign(raw_sbx))
+        self.assertEqual(tx.queued_payloads, [])
+        self.assertEqual((attempt.disposition, attempt.review_reason), ("review", "environment_mismatch"))
+        self.assertEqual(order.state, "draft")
+        client.invoices.get.assert_not_called()
+
+        # Reconcile and recover_invoice also block without API calls
+        attempt.disposition = "open"
+        attempt.review_reason = False
+        with patch.object(self.sdk, "make_client", return_value=client):
+            self.assertEqual(self.payment.reconcile_attempt(attempt), "observed")
+            self.assertEqual((attempt.disposition, attempt.review_reason), ("review", "environment_mismatch"))
+            attempt.disposition = "open"
+            attempt.review_reason = False
+            self.refund.recover_invoice(attempt)
+            self.assertEqual((attempt.disposition, attempt.review_reason), ("review", "environment_mismatch"))
+            self.assertEqual(attempt.paymos_reconcile_count, self.refund.MAX_CHECKS)
+        self.assertEqual(tx.queued_payloads, [])
+        client.invoices.get.assert_not_called()
+
+        # Pre-existing unconsumed done marker is blocked by validate_invoice_marker and excluded from stranded_markers
+        marker = env["paymos.event"].create({
+            "company_id": attempt.company_id.id, "provider_id": provider.id,
+            "connection_id": sbx_conn.id, "attempt_id": attempt.id, "transaction_id": tx.id,
+            "project_id": "prj_unit", "environment": "sandbox", "generation": 1,
+            "event_id": "evt_prequeued_sbx", "raw_sha256": "a" * 64, "kind": "invoice",
+            "refund_operation_id": 0, "invoice_id": "inv_sbx_iso1",
+            "external_order_id": attempt.external_order_id, "provider_reference": "inv_sbx_iso1",
+            "provider_status": "paid", "target_state": "done", "amount": "12.34", "currency": "EUR",
+            "token_currency": "USDC", "token_network": "ERC20", "token_expected": "12.34", "token_paid": "12.34",
+            "consumed": False,
+        })
+        attempt.disposition = "open"
+        attempt.review_reason = False
+        self.assertFalse(self.payment.validate_invoice_marker(marker))
+        self.assertEqual((attempt.disposition, attempt.review_reason), ("review", "environment_mismatch"))
+        with (
+            patch.object(self.payment, "_has_native_queue", return_value=False),
+            patch.object(self.payment, "_errored_queue_count", return_value=0),
+        ):
+            self.assertFalse(self.payment._marker_is_requeueable(marker))
+            self.assertEqual(len(self.payment.stranded_markers(env)), 0)
+            # Switching back to sandbox makes an open non-mismatch marker requeueable (proving the guard above did the blocking).
+            provider.paymos_active_connection_id = sbx_conn
+            provider.is_live = False
+            attempt.disposition = "open"
+            attempt.review_reason = False
+            self.assertTrue(self.payment._marker_is_requeueable(marker))
+            provider.paymos_active_connection_id = live_conn
+            provider.is_live = True
+
+        # 2. Disconnected provider (paymos_active_connection_id = empty) blocks settlement too
+        provider.paymos_active_connection_id = _RecordSet()
+        provider.is_live = False
+        attempt.disposition = "open"
+        attempt.review_reason = False
+        self.assertFalse(self.payment.is_attempt_active_environment(attempt))
+        raw_disc = json.dumps({
+            "event_id": "evt_disc_1", "event_type": "invoice.paid", "version": 1,
+            "occurred_at": 1700000200, "data": paid_sbx,
+        }).encode("utf-8")
+        with (
+            patch.object(self.sdk, "make_client", return_value=client),
+            patch.object(self.sdk, "webhook_verifier", side_effect=lambda c: _HmacVerifier(c.webhook_secret)),
+        ):
+            self.payment.handle_webhook(env, raw_disc, self._sign(raw_disc))
+        self.assertEqual(tx.queued_payloads, [])
+        self.assertEqual((attempt.disposition, attempt.review_reason), ("review", "environment_mismatch"))
+
+        # 3. Live attempt paid while provider temporarily switched back to SANDBOX -> held in review, never cancelled/settled
+        env2, provider2, sbx_conn2, order2, tx2 = self._build_env()
+        live_creds2 = self.connect.Credentials(
+            "prj_unit", "live", "pk_live_unit", "sk_live_unit", "whsec_live_unit",
+            ("invoice_refunds_v1",), 1, True,
+        )
+        binding2 = {
+            "provider_id": provider2.id, "company_id": tx2.company_id.id,
+            "generation": 1, "source_url": "https://odoo-unit.example",
+        }
+        live_conn2 = env2["paymos.connection"].create(dict(
+            binding2,
+            environment="live",
+            project_id="prj_unit",
+            credentials_envelope=self.connect.seal_credentials(live_creds2, **binding2),
+        ))
+        tx2.is_live = True
+        tx2._paymos_mark_checkout_pending()
+        live_attempt = env2["paymos.attempt"].create({
+            "company_id": tx2.company_id.id, "provider_id": provider2.id,
+            "connection_id": live_conn2.id, "sale_order_id": order2.id,
+            "transaction_id": tx2.id, "project_id": "prj_unit", "environment": "live",
+            "generation": 1, "external_order_id": "odoo_live_in_sbx_1", "invoice_id": "inv_live_iso2",
+            "disposition": "open", "amount": "12.34", "currency": "EUR",
+        })
+        tx2._attempt = live_attempt
+        # Provider is active in SANDBOX (sbx_conn2, is_live=False)
+        self.assertFalse(self.payment.is_attempt_active_environment(live_attempt))
+        paid_live = {
+            "invoice_id": "inv_live_iso2", "project_id": "prj_unit", "is_test": False,
+            "status": "paid", "is_final": True,
+            "order": {"external_id": "odoo_live_in_sbx_1", "amount": "12.34", "currency": "EUR"},
+            "payment": {"currency": "USDC", "network": "ERC20", "expected": "12.34", "paid": "12.34"},
+        }
+        raw_live = json.dumps({
+            "event_id": "evt_live_in_sbx_2", "event_type": "invoice.paid", "version": 1,
+            "occurred_at": 1700000300, "data": paid_live,
+        }).encode("utf-8")
+        with (
+            patch.object(self.sdk, "make_client", return_value=client),
+            patch.object(self.sdk, "webhook_verifier", side_effect=lambda c: _HmacVerifier(c.webhook_secret)),
+        ):
+            self.payment.handle_webhook(env2, raw_live, self._sign(raw_live, secret="whsec_live_unit"))
+        self.assertEqual(tx2.queued_payloads, [])
+        self.assertEqual((live_attempt.disposition, live_attempt.review_reason), ("review", "environment_mismatch"))
+        self.assertEqual(tx2.state, "pending")
+        self.assertEqual(order2.state, "draft")
 
 
 class ConnectJsAndStaticContractTests(unittest.TestCase):

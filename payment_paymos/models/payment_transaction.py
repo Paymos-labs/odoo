@@ -347,6 +347,11 @@ class PaymentTransaction(models.Model):
             attempt = transaction._paymos_attempt()
             if not attempt or not attempt.invoice_id:
                 raise UserError(self.env._("Paymos has no verified invoice to reconcile for this transaction."))
+            if not payment.is_attempt_active_environment(attempt):
+                payment._lock_attempt_transaction(attempt)
+                if attempt.disposition not in ("paid", "cancelled", "expired"):
+                    payment._mark_review(attempt, "environment_mismatch")
+                raise UserError(self.env._("This Paymos payment belongs to an inactive environment or disconnected connection."))
             try:
                 payment.reconcile_attempt(attempt)
             except payment.CheckoutError:
@@ -410,6 +415,11 @@ class PaymentTransaction(models.Model):
 
         # Fetch authoritative API snapshot BEFORE acquiring FOR UPDATE row locks.
         if marker.kind == "invoice":
+            if not payment.is_attempt_active_environment(marker.attempt_id):
+                payment._lock_attempt_transaction(marker.attempt_id)
+                if marker.attempt_id.disposition not in ("paid", "cancelled", "expired"):
+                    payment._mark_review(marker.attempt_id, "environment_mismatch")
+                return
             snapshot = payment.fetch_invoice_marker_snapshot(marker)
         else:
             snapshot = refund.fetch_refund_marker_snapshot(self, marker)
@@ -511,6 +521,7 @@ class PaymentTransaction(models.Model):
         attempt = self._paymos_attempt()
         if (
             not attempt or self.state not in ("pending", "done", "cancel")
+            or not payment.is_attempt_active_environment(attempt)
             or not attempt.sale_order_id.try_lock_for_update(allow_referencing=True)
         ):
             return False

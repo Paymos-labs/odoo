@@ -130,7 +130,16 @@ class PaymosRefund(models.Model):
         for attempt in attempts:
             try:
                 with self.env.cr.savepoint():
-                    refund.recover_invoice(attempt)
+                    if not payment.is_attempt_active_environment(attempt):
+                        if getattr(attempt, "disposition", None) not in ("paid", "cancelled", "expired"):
+                            payment._mark_review(attempt, "environment_mismatch")
+                        if hasattr(attempt, "write"):
+                            attempt.write({
+                                "paymos_reconcile_count": refund.MAX_CHECKS,
+                                "paymos_reconcile_after": fields.Datetime.now() + timedelta(minutes=60),
+                            })
+                    else:
+                        refund.recover_invoice(attempt)
             except Exception as error:
                 _logger.error(
                     "Paymos cron failed for attempt %s (%s).",
@@ -141,7 +150,11 @@ class PaymosRefund(models.Model):
         for marker in stranded:
             try:
                 with self.env.cr.savepoint():
-                    payment.requeue_marker(marker)
+                    if (
+                        getattr(marker, "kind", None) != "invoice"
+                        or payment.is_attempt_active_environment(getattr(marker, "attempt_id", None))
+                    ):
+                        payment.requeue_marker(marker)
             except Exception as error:
                 _logger.error(
                     "Paymos cron failed while requeuing marker %s (%s).",

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [1.2.12] - 2026-12-28
+
+- security(plugins): enforce active-environment isolation and strict boolean is_test across 26 packages
+
 ## [1.2.11] - 2026-12-27
 
 - chore: bundle Paymos Python SDK v1.8.0

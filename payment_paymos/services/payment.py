@@ -785,8 +785,29 @@ def _lock_attempt_transaction(attempt):
         raise CheckoutError("checkout_busy")
 
 
-def assert_native_attempt(attempt, *, check_order_amount=True):
+def is_attempt_active_environment(attempt):
+    """Return True only when the attempt matches the provider's active connection and mode."""
+    if not attempt:
+        return False
+    provider = getattr(attempt, "provider_id", None)
+    if not provider:
+        return False
+    if hasattr(provider, "sudo"):
+        provider = provider.sudo()
+    active = getattr(provider, "paymos_active_connection_id", None)
+    is_live = getattr(provider, "is_live", None)
+    if not active or not isinstance(is_live, bool):
+        return False
+    return (
+        attempt.connection_id == active
+        and attempt.environment == ("live" if is_live else "sandbox")
+    )
+
+
+def assert_native_attempt(attempt, *, check_order_amount=True, require_active_environment=True):
     """Validate the actual native relations, including links added from the order side."""
+    if require_active_environment and not is_attempt_active_environment(attempt):
+        raise CheckoutError("environment_mismatch")
     transaction = attempt.transaction_id
     order = attempt.sale_order_id
     if (
@@ -1031,6 +1052,9 @@ def _invoice_observation(attempt, fresh, signed, event_type, credentials, client
                 return "observe", None, None
         return "observe", None, None
 
+    if not is_attempt_active_environment(attempt):
+        return "observe", "environment_mismatch", None
+
     if status in _PAID_STATUSES:
         if not final:
             raise CheckoutError("invoice_status_changed")
@@ -1093,15 +1117,18 @@ def _queue_invoice(
     attempt, fresh, signed, event_type, event_id, raw_sha256, credentials, client, *,
     retry=False, blocking_refund=_UNSET,
 ):
-    try:
-        target_state, reason, coverage = _invoice_observation(
-            attempt, fresh, signed, event_type, credentials, client, blocking_refund=blocking_refund,
-        )
-    except CheckoutError as error:
-        if error.code.startswith("refund_") or error.code == "accounting_unavailable":
-            attempt.invoice_id = fresh["invoice_id"]
-            _mark_review(attempt, error.code)
-        raise
+    if attempt.disposition not in ("paid", *_REPLACEABLE) and not is_attempt_active_environment(attempt):
+        target_state, reason, coverage = "observe", "environment_mismatch", None
+    else:
+        try:
+            target_state, reason, coverage = _invoice_observation(
+                attempt, fresh, signed, event_type, credentials, client, blocking_refund=blocking_refund,
+            )
+        except CheckoutError as error:
+            if error.code.startswith("refund_") or error.code == "accounting_unavailable":
+                attempt.invoice_id = fresh["invoice_id"]
+                _mark_review(attempt, error.code)
+            raise
     if retry:
         raw_sha256 = hashlib.sha256(f"{raw_sha256}|{target_state}|{reason or ''}".encode("ascii")).hexdigest()
         event_id = f"reconcile_{raw_sha256}"
@@ -1159,6 +1186,24 @@ def handle_webhook(env, raw, signature):
                 raise WebhookError(503)
             return
 
+        if not is_attempt_active_environment(attempt):
+            _lock_attempt_transaction(attempt)
+            if _existing_event(attempt, event["event_id"], raw_sha256):
+                return
+            status = data.get("status")
+            provider_status = status if isinstance(status, str) and status in _INVOICE_STATUSES else "unknown"
+            record_projection(
+                attempt,
+                event_id=event["event_id"],
+                raw_sha256=raw_sha256,
+                provider_status=provider_status,
+                target_state="observe",
+                invoice_id=data["invoice_id"] if not attempt.invoice_id else None,
+            )
+            if attempt.disposition not in ("paid", *_REPLACEABLE):
+                _mark_review(attempt, "environment_mismatch")
+            return
+
         # Fetch authoritative API state before acquiring DB row locks.
         client = _sdk_call(sdk.make_client, credentials)
         fresh = _sdk_call(client.invoices.get, data["invoice_id"])
@@ -1187,7 +1232,8 @@ def fetch_invoice_marker_snapshot(marker):
     """Fetch fresh invoice and refund snapshot outside DB row locks."""
     attempt = marker.attempt_id
     if (
-        attempt.review_reason in _HARD_REVIEW
+        not is_attempt_active_environment(attempt)
+        or attempt.review_reason in _HARD_REVIEW
         or attempt.disposition in (*_REPLACEABLE, "paid")
     ):
         return None
@@ -1210,10 +1256,20 @@ def fetch_invoice_marker_snapshot(marker):
 def validate_invoice_marker(marker, *, snapshot=_UNSET, locked=False):
     """Recheck an unconsumed exact marker before native settlement."""
     attempt = marker.attempt_id
+    if not is_attempt_active_environment(attempt):
+        if not locked:
+            _lock_attempt_transaction(attempt)
+        if attempt.disposition not in ("paid", *_REPLACEABLE):
+            _mark_review(attempt, "environment_mismatch")
+        return False
     if snapshot is _UNSET:
         snapshot = fetch_invoice_marker_snapshot(marker)
     if not locked:
         _lock_attempt_transaction(attempt)
+    if not is_attempt_active_environment(attempt):
+        if attempt.disposition not in ("paid", *_REPLACEABLE):
+            _mark_review(attempt, "environment_mismatch")
+        return False
     assert_native_attempt(attempt, check_order_amount=marker.target_state == "done")
     if (
         _current_attempt(attempt.env["paymos.attempt"], attempt.sale_order_id) != attempt
@@ -1259,6 +1315,11 @@ def validate_invoice_marker(marker, *, snapshot=_UNSET, locked=False):
 
 def reconcile_attempt(attempt):
     """Re-read a saved invoice through its generation and reuse the native queue."""
+    if not is_attempt_active_environment(attempt):
+        _lock_attempt_transaction(attempt)
+        if attempt.disposition not in ("paid", *_REPLACEABLE):
+            _mark_review(attempt, "environment_mismatch")
+        return "observed"
     if not attempt.invoice_id:
         return "deferred"
     credentials = credentials_for_attempt(attempt)
@@ -1296,8 +1357,9 @@ def _marker_is_requeueable(marker):
     attempt = marker.attempt_id
     if marker.kind == "invoice":
         if (
-            attempt.disposition in ("paid", *_REPLACEABLE)
-            or attempt.review_reason in (*_HARD_REVIEW, "external_full_refund")
+            not is_attempt_active_environment(attempt)
+            or attempt.disposition in ("paid", *_REPLACEABLE)
+            or attempt.review_reason in (*_HARD_REVIEW, "external_full_refund", "environment_mismatch")
         ):
             return False
     else:
@@ -1331,5 +1393,9 @@ def requeue_marker(marker):
     attempt = marker.attempt_id
     child = marker.transaction_id if marker.kind == "refund" else None
     refund._lock_refund(attempt, child)
+    if marker.kind == "invoice" and not is_attempt_active_environment(attempt):
+        if attempt.disposition not in ("paid", *_REPLACEABLE):
+            _mark_review(attempt, "environment_mismatch")
+        return
     if _marker_is_requeueable(marker):
         marker.transaction_id._record({"paymos_event_id": marker.id})

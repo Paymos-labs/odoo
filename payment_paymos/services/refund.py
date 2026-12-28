@@ -156,7 +156,7 @@ def request_operation(parent, mode, amount=None):
     if not attempt or parent.state != "done" or attempt.disposition != "paid" or not attempt.invoice_id:
         raise payment.CheckoutError("refund_original_unverified")
     _lock_refund(attempt)
-    payment.assert_native_attempt(attempt, check_order_amount=False)
+    payment.assert_native_attempt(attempt, check_order_amount=False, require_active_environment=False)
     marker = _paid_marker(attempt)
     if mode == "full":
         try:
@@ -355,7 +355,7 @@ def _check_local_operation(operation):
     attempt = operation.attempt_id
     if attempt.review_reason in payment._HARD_REVIEW:
         raise payment.CheckoutError("refund_needs_review")
-    payment.assert_native_attempt(attempt, check_order_amount=False)
+    payment.assert_native_attempt(attempt, check_order_amount=False, require_active_environment=False)
     _paid_marker(attempt)
     _assert_parent_accounted(attempt.transaction_id)
     if operation.child_transaction_id:
@@ -608,6 +608,19 @@ def postprocess_marker(child):
 
 def recover_invoice(attempt):
     """Recover a missed callback or lost create response without holding locks across HTTPS."""
+    if not payment.is_attempt_active_environment(attempt):
+        try:
+            payment._lock_attempt_transaction(attempt)
+        except payment.CheckoutError:
+            return
+        if attempt.disposition not in (*payment._REPLACEABLE, "paid"):
+            payment._mark_review(attempt, "environment_mismatch")
+        attempt.write({
+            "paymos_reconcile_count": MAX_CHECKS,
+            "paymos_reconcile_after": fields.Datetime.now() + timedelta(minutes=60),
+        })
+        return
+
     reconcile_result = None
     had_error = False
     try:

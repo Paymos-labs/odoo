@@ -574,3 +574,106 @@ class TestPaymosWebhook(HttpCase):
                 self.assertEqual(self._post(self._raw(invoice, f"evt_long_{label}")).status_code, 503)
                 self.assertEqual(attempt.review_reason, "refund_snapshot_invalid")
                 self.assertFalse(self._queue(tx))
+
+    def test_live_switch_and_disconnect_block_historical_sandbox_settlement(self):
+        # Provision live sibling connection for the same generation/project.
+        live_credentials = connect.Credentials(
+            _PROJECT, "live", "pk_live_webhook_fixture", "sk_live_webhook_fixture", "whsec_live_webhook_fixture",
+            ("invoice_refunds_v1",), 1, True,
+        )
+        binding = {
+            "provider_id": self.provider.id, "company_id": self.company.id,
+            "generation": 1, "source_url": _SOURCE,
+        }
+        live_connection = self.env["paymos.connection"].create(dict(
+            binding, project_id=_PROJECT, environment="live",
+            credentials_envelope=connect.seal_credentials(live_credentials, **binding),
+        ))
+
+        # 1. Open a sandbox attempt, then switch the provider to LIVE before payment webhook/reconcile/confirm.
+        order1, tx1, attempt1 = self._attempt()
+        attempt1.write({"invoice_id": "inv_sbx_switch_1", "disposition": "open"})
+        self.provider.sudo().write({
+            "paymos_active_connection_id": live_connection.id,
+            "is_live": True,
+            "active": True,
+            "is_published": True,
+        })
+
+        invoice1 = self._invoice(attempt1, invoice_id="inv_sbx_switch_1")
+        self.client.invoices.get.return_value = invoice1
+        self.assertEqual(self._post(self._raw(invoice1, "evt_sbx_after_live_switch")).status_code, 200)
+        self.assertFalse(self._queue(tx1))
+        self.assertEqual((attempt1.disposition, attempt1.review_reason), ("review", "environment_mismatch"))
+        self.assertEqual((tx1.state, order1.state), ("pending", "draft"))
+        self.assertFalse(tx1.invoice_ids)
+        self.assertFalse(tx1.payment_id)
+        self.factory.assert_not_called()
+
+        # Reconcile and admin action_confirm must also refuse settlement while active mode is LIVE.
+        self.assertEqual(payment.reconcile_attempt(attempt1), "observed")
+        self.assertFalse(self._queue(tx1))
+        self.assertEqual((tx1.state, order1.state), ("pending", "draft"))
+        with self.assertRaises(UserError):
+            tx1.with_user(self.admin).with_context(allowed_company_ids=self.company.ids).action_confirm()
+        self.assertEqual((tx1.state, order1.state), ("pending", "draft"))
+
+        # 2. Pre-queued sandbox marker MUST NOT settle in _process or _post_process after switching to LIVE.
+        self.provider.sudo().write({
+            "paymos_active_connection_id": self.connection.id,
+            "is_live": False,
+            "active": True,
+            "is_published": True,
+        })
+        order2, tx2, attempt2 = self._attempt()
+        invoice2 = self._invoice(attempt2, invoice_id="inv_sbx_prequeued_2")
+        self.client.invoices.get.return_value = invoice2
+        self.assertEqual(self._post(self._raw(invoice2, "evt_sbx_prequeued_2")).status_code, 200)
+        self.assertEqual(len(self._queue(tx2)), 1)
+
+        self.provider.sudo().write({
+            "paymos_active_connection_id": live_connection.id,
+            "is_live": True,
+            "active": True,
+            "is_published": True,
+        })
+        self._consume(tx2)
+        self.assertEqual((attempt2.disposition, attempt2.review_reason), ("review", "environment_mismatch"))
+        self.assertEqual((tx2.state, order2.state), ("pending", "draft"))
+        self.assertFalse(tx2.is_post_processed)
+        self.assertFalse(tx2.invoice_ids)
+        self.assertFalse(tx2.payment_id)
+        self.assertFalse(payment.stranded_markers(self.env).filtered(lambda m: m.attempt_id == attempt2))
+
+        # 3. Disconnect provider -> open historical sandbox attempt cannot settle via webhook, reconcile, or action_confirm.
+        self.provider.sudo().write({
+            "paymos_active_connection_id": self.connection.id,
+            "is_live": False,
+            "active": True,
+            "is_published": True,
+        })
+        order3, tx3, attempt3 = self._attempt()
+        attempt3.write({"invoice_id": "inv_sbx_disconnect_3", "disposition": "open"})
+        self.provider.sudo().write({
+            "paymos_pending_envelope": False,
+            "paymos_active_connection_id": False,
+            "is_live": False,
+            "active": True,
+            "is_published": False,
+        })
+        self.factory.reset_mock()
+
+        invoice3 = self._invoice(attempt3, invoice_id="inv_sbx_disconnect_3")
+        self.client.invoices.get.return_value = invoice3
+        self.assertEqual(self._post(self._raw(invoice3, "evt_sbx_after_disconnect")).status_code, 200)
+        self.assertFalse(self._queue(tx3))
+        self.assertEqual((attempt3.disposition, attempt3.review_reason), ("review", "environment_mismatch"))
+        self.assertEqual((tx3.state, order3.state), ("pending", "draft"))
+        self.assertFalse(tx3.invoice_ids)
+        self.assertFalse(tx3.payment_id)
+        self.factory.assert_not_called()
+
+        self.assertEqual(payment.reconcile_attempt(attempt3), "observed")
+        with self.assertRaises(UserError):
+            tx3.with_user(self.admin).with_context(allowed_company_ids=self.company.ids).action_confirm()
+        self.assertEqual((tx3.state, order3.state), ("pending", "draft"))
