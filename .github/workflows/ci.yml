@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: ['20.0', 'main']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install standalone test dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check cryptography "git+https://github.com/Paymos-labs/python-sdk.git"
+
+      - name: AST syntax check all Python files
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import ast
+          import pathlib
+          import sys
+
+          files = sorted(
+              path
+              for path in pathlib.Path(".").rglob("*.py")
+              if ".git" not in path.parts and ".venv" not in path.parts
+          )
+          if not files:
+              sys.exit("No Python files found to check.")
+          for path in files:
+              ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+          print(f"PASS ast_check ({len(files)} Python files)")
+          PY
+
+      - name: Run Odoo standalone unittest suite
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s payment_paymos/tests -p 'test_standalone.py' -v

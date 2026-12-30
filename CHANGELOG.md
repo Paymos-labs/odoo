@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [1.2.14] - 2026-12-31
+
+- fix(cms-plugins): align php-sdk floor to ^1.14.2 and add standalone CI to all 11 Tier-1 CMS repos
+- chore: rebuild canonical CMS package
+
 ## [1.2.13] - 2026-12-30
 
 - fix(plugins,sdks): harden webhook env parity, retry storms, SSRF, redirects & release scripts (Waves 3-10)
