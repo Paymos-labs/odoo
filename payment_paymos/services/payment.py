@@ -61,8 +61,9 @@ _UNSET = object()
 
 
 class CheckoutError(ValueError):
-    def __init__(self, code):
+    def __init__(self, code, *, api_status=None):
         self.code = code
+        self.api_status = api_status
         super().__init__(code)
 
 
@@ -692,6 +693,15 @@ class WebhookError(ValueError):
         super().__init__(f"Paymos webhook status {status}")
 
 
+def _is_non_transient_4xx(error):
+    if not _is_vendor_error(error, "PaymosError"):
+        return False
+    status = getattr(error, "status", None)
+    if status is None:
+        status = getattr(error, "status_code", None)
+    return type(status) is int and 400 <= status < 500 and status not in (408, 429)
+
+
 def _sdk_call(operation, *args, **kwargs):
     try:
         return operation(*args, **kwargs)
@@ -699,6 +709,11 @@ def _sdk_call(operation, *args, **kwargs):
         raise
     except Exception as error:
         if isinstance(error, (OSError, sdk.PaymosSdkError)) or _is_vendor_error(error, "PaymosError"):
+            if _is_non_transient_4xx(error):
+                status = getattr(error, "status", None)
+                if status is None:
+                    status = getattr(error, "status_code", None)
+                raise CheckoutError("api_permanent_4xx", api_status=status) from None
             raise CheckoutError("connection_unavailable") from None
         raise
 
@@ -757,21 +772,39 @@ def _webhook_attempt(env, data, *, withdrawal):
     return attempt, project_id, environment
 
 
-def _verify_project_webhook(env, project_id, environment, raw, signature):
-    """Verify HMAC against any Paymos connection for this project/environment."""
-    connections = env["paymos.connection"].sudo().search([
-        ("project_id", "=", project_id),
-        ("environment", "=", environment),
-    ], order="generation desc", limit=16)
-    for connection in connections:
-        try:
-            credentials = _credentials_for_connection(connection)
-            verifier = _sdk_call(sdk.webhook_verifier, credentials)
-        except CheckoutError:
-            continue
-        if verifier.verify(signature, raw):
-            return True
+def _verify_configured_webhook(env, raw, signature, *, project_id=None, environment=None):
+    """Verify HMAC against configured Paymos connections (same-project first, then any configured)."""
+    connection_model = env["paymos.connection"].sudo()
+    seen_ids = set()
+    search_domains = []
+    if isinstance(project_id, str) and project_id and environment in ("sandbox", "live"):
+        search_domains.append(([("project_id", "=", project_id), ("environment", "=", environment)], 16))
+    if environment in ("sandbox", "live"):
+        search_domains.append(([("environment", "=", environment)], 64))
+    else:
+        search_domains.append(([], 64))
+
+    for domain, limit in search_domains:
+        connections = connection_model.search(domain, order="generation desc", limit=limit)
+        for connection in connections:
+            conn_id = getattr(connection, "id", None)
+            if conn_id is not None and conn_id in seen_ids:
+                continue
+            if conn_id is not None:
+                seen_ids.add(conn_id)
+            try:
+                credentials = _credentials_for_connection(connection)
+                verifier = _sdk_call(sdk.webhook_verifier, credentials)
+            except CheckoutError:
+                continue
+            if verifier.verify(signature, raw):
+                return True
     return False
+
+
+def _verify_project_webhook(env, project_id, environment, raw, signature):
+    """Verify HMAC against any configured Paymos connection for this environment (same-project first)."""
+    return _verify_configured_webhook(env, raw, signature, project_id=project_id, environment=environment)
 
 
 def _attempt_lock(attempt):
@@ -988,7 +1021,9 @@ def _blocking_refund(client, credentials, attempt, invoice_id):
         return _sdk_call(refund.blocking_full_refund, client, credentials, attempt, invoice_id)
     except refund.RefundSnapshotError as error:
         raise CheckoutError(str(error)) from None
-    except CheckoutError:
+    except CheckoutError as error:
+        if error.code == "api_permanent_4xx":
+            raise
         raise CheckoutError("refund_snapshot_unavailable") from None
 
 
@@ -1154,10 +1189,25 @@ def handle_webhook(env, raw, signature):
     data = event["data"]
     event_type = event["event_type"]
     withdrawal = event_type in _WITHDRAWAL_EVENTS
+
+    # Non-refund merchant payouts (withdrawal.* with type != "refund") do not carry an invoice_id:
+    # verify HMAC against configured Paymos connections BEFORE requiring invoice_id so valid payouts
+    # return HTTP 200 without 400 retry storms while forged requests still fail closed with 401.
+    if withdrawal and data.get("type") != "refund":
+        is_test = data.get("is_test")
+        if is_test is not None and type(is_test) is not bool:
+            if not _verify_configured_webhook(env, raw, signature):
+                raise WebhookError(401)
+            raise WebhookError(400)
+        environment = ("sandbox" if is_test else "live") if type(is_test) is bool else None
+        if _verify_configured_webhook(env, raw, signature, project_id=data.get("project_id"), environment=environment):
+            return "ignored_non_refund_payout"
+        raise WebhookError(401)
+
     attempt, project_id, environment = _webhook_attempt(env, data, withdrawal=withdrawal)
     if not attempt:
-        if _verify_project_webhook(env, project_id, environment, raw, signature):
-            return
+        if _verify_configured_webhook(env, raw, signature, project_id=project_id, environment=environment):
+            return "ignored_foreign"
         raise WebhookError(401)
     try:
         credentials = credentials_for_attempt(attempt)
@@ -1174,22 +1224,22 @@ def handle_webhook(env, raw, signature):
         existing = _event_marker(attempt, event["event_id"])
         if existing:
             if existing.attempt_id == attempt and hmac.compare_digest(existing.raw_sha256, raw_sha256):
-                return
+                return "duplicate"
             _lock_attempt_transaction(attempt)
             _existing_event(attempt, event["event_id"], raw_sha256)
-            return
+            return "duplicate"
         if withdrawal:
             result = attempt.transaction_id._paymos_process_withdrawal(event | {
                 "attempt_id": attempt.id, "raw_sha256": raw_sha256,
             })
             if result not in ("processed", "ignored"):
                 raise WebhookError(503)
-            return
+            return result
 
         if not is_attempt_active_environment(attempt):
             _lock_attempt_transaction(attempt)
             if _existing_event(attempt, event["event_id"], raw_sha256):
-                return
+                return "duplicate"
             status = data.get("status")
             provider_status = status if isinstance(status, str) and status in _INVOICE_STATUSES else "unknown"
             record_projection(
@@ -1202,16 +1252,38 @@ def handle_webhook(env, raw, signature):
             )
             if attempt.disposition not in ("paid", *_REPLACEABLE):
                 _mark_review(attempt, "environment_mismatch")
-            return
+            return "environment_mismatch"
 
         # Fetch authoritative API state before acquiring DB row locks.
         client = _sdk_call(sdk.make_client, credentials)
-        fresh = _sdk_call(client.invoices.get, data["invoice_id"])
-        check_invoice_binding(fresh, attempt, expected_invoice_id=data["invoice_id"])
+        fresh = None
         try:
+            fresh = _sdk_call(client.invoices.get, data["invoice_id"])
+            check_invoice_binding(fresh, attempt, expected_invoice_id=data["invoice_id"])
             blocking = _prefetch_invoice_blocking_refund(attempt, fresh, data, event_type, credentials, client)
         except CheckoutError as error:
-            if error.code.startswith("refund_"):
+            if error.code in ("api_permanent_4xx", "invoice_binding_mismatch"):
+                _lock_attempt_transaction(attempt)
+                if _existing_event(attempt, event["event_id"], raw_sha256):
+                    return "duplicate"
+                status = data.get("status")
+                provider_status = status if isinstance(status, str) and status in _INVOICE_STATUSES else "unknown"
+                record_projection(
+                    attempt,
+                    event_id=event["event_id"],
+                    raw_sha256=raw_sha256,
+                    provider_status=provider_status,
+                    target_state="observe",
+                    invoice_id=data["invoice_id"] if not attempt.invoice_id else None,
+                )
+                review_reason = (
+                    f"api_error_{error.api_status}"
+                    if error.code == "api_permanent_4xx" and error.api_status
+                    else error.code
+                )
+                _mark_review(attempt, review_reason)
+                return "manual_review"
+            if error.code.startswith("refund_") and fresh is not None:
                 _lock_attempt_transaction(attempt)
                 attempt.invoice_id = fresh["invoice_id"]
                 _mark_review(attempt, error.code)
@@ -1219,11 +1291,12 @@ def handle_webhook(env, raw, signature):
 
         _lock_attempt_transaction(attempt)
         if _existing_event(attempt, event["event_id"], raw_sha256):
-            return
+            return "duplicate"
         _queue_invoice(
             attempt, fresh, data, event_type, event["event_id"], raw_sha256, credentials, client,
             blocking_refund=blocking,
         )
+        return "processed"
     except CheckoutError as error:
         raise WebhookError(409 if error.code == "event_conflict" else 503) from None
 
@@ -1375,16 +1448,27 @@ def _marker_is_requeueable(marker):
 
 def stranded_markers(env, *, limit=8):
     """Return unconsumed markers whose native payment.data row errored or is missing."""
-    candidates = env["paymos.event"].sudo().search([
-        ("consumed", "=", False),
-        ("target_state", "in", ("done", "cancel")),
-    ], order="id", limit=limit * 4)
     selected = env["paymos.event"]
-    for marker in candidates:
-        if _marker_is_requeueable(marker):
-            selected |= marker
-            if len(selected) >= limit:
-                break
+    if limit <= 0:
+        return selected
+    batch_size = max(limit * 4, 32)
+    last_id = 0
+    while len(selected) < limit:
+        candidates = env["paymos.event"].sudo().search([
+            ("consumed", "=", False),
+            ("target_state", "in", ("done", "cancel")),
+            ("id", ">", last_id),
+        ], order="id", limit=batch_size)
+        if not candidates:
+            break
+        for marker in candidates:
+            last_id = marker.id
+            if _marker_is_requeueable(marker):
+                selected |= marker
+                if len(selected) >= limit:
+                    break
+        if len(candidates) < batch_size:
+            break
     return selected
 
 

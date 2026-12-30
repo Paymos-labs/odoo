@@ -83,26 +83,73 @@ def _default_transport(
     request = Request(url, data=body, headers=dict(headers), method=method)
     try:
         with _OPENER.open(request, timeout=timeout) as response:
-            return Response(response.status, response.read().decode("utf-8"), dict(response.headers.items()))
+            return Response(
+                response.status,
+                response.read().decode("utf-8", errors="replace"),
+                dict(response.headers.items()),
+            )
     except HTTPError as error:
-        return Response(error.code, error.read().decode("utf-8"), dict(error.headers.items()))
+        return Response(
+            error.code,
+            error.read().decode("utf-8", errors="replace"),
+            dict(error.headers.items()),
+        )
 
 
 def _validate_base_url(value: str) -> str:
-    """Reject a base URL that would put the API secret on the wire in the clear.
+    """Reject a base URL that would put the API secret on the wire in the clear or drift paths.
 
-    The secret signs every request, so the scheme of the base URL decides whether that
-    credential is readable in transit. HTTPS is the only acceptable answer in production;
-    plain HTTP is allowed solely against a loopback host, which is what a local integration
-    test points at. Mirrors the Rust SDK's validate_base_url — same rule, same wording, in
-    every language.
+    The secret signs every request, so the base URL decides both whether that credential is
+    readable in transit and whether the signed path matches the request target. HTTPS is the
+    only acceptable answer in production; plain HTTP is allowed solely against a loopback host,
+    which is what a local integration test points at. Mirrors the Rust SDK's validate_base_url
+    — same rule, same wording, in every language.
     """
-    parsed = urlparse(value)
-    host = (parsed.hostname or "").lower()
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigurationError("base_url must be a non-empty string.")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch in "%?#@\\;" for ch in value):
+        raise ConfigurationError(
+            "base_url must contain only scheme and authority without userinfo, query, fragment, or percent-encoding."
+        )
+    lower = value.lower()
+    if not (lower.startswith("https://") or lower.startswith("http://")):
+        raise ConfigurationError("base_url must use HTTPS (HTTP is allowed only for loopback tests).")
+
+    rest = value[value.index("://") + 3 :]
+    slash_index = rest.find("/")
+    raw_authority = rest if slash_index == -1 else rest[:slash_index]
+    raw_path = "" if slash_index == -1 else rest[slash_index:]
+    if not raw_authority or raw_authority.endswith(":"):
+        raise ConfigurationError("base_url must contain a non-empty host.")
+    if raw_path not in {"", "/"}:
+        raise ConfigurationError("base_url must contain only scheme and authority without a path.")
+
+    try:
+        parsed = urlparse(value)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as error:
+        raise ConfigurationError("base_url is not a valid URL.") from error
+
+    if (
+        not parsed.netloc
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in {"", "/"}
+    ):
+        raise ConfigurationError("base_url must contain only scheme and authority.")
+    if port is not None and not (1 <= port <= 65535):
+        raise ConfigurationError("base_url port must be between 1 and 65535.")
+
+    host = hostname.lower()
     loopback = host in {"localhost", "127.0.0.1", "::1"}
     if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
         raise ConfigurationError("base_url must use HTTPS (HTTP is allowed only for loopback tests).")
-    return value.rstrip("/")
+    return value[:-1] if value.endswith("/") else value
 
 
 class Paymos:
@@ -230,7 +277,8 @@ class Invoices:
         return cast(Invoice, self.client.request("POST", "/v1/invoices", payload))
 
     def get(self, invoice_id: str) -> Invoice:
-        return cast(Invoice, self.client.request("GET", f"/v1/invoices/{encode_path_segment(invoice_id)}"))
+        encoded_id = _require_id(invoice_id, "invoice_id")
+        return cast(Invoice, self.client.request("GET", f"/v1/invoices/{encoded_id}"))
 
     def list(
         self,
@@ -278,30 +326,31 @@ class Invoices:
         yield from _iterate(self.list, max_pages, filters)
 
     def cancel(self, invoice_id: str, reason: str) -> Invoice:
+        encoded_id = _require_id(invoice_id, "invoice_id")
         _reason(reason)
         return cast(
             Invoice,
-            self.client.request("POST", f"/v1/invoices/{encode_path_segment(invoice_id)}/cancel", {"reason": reason}),
+            self.client.request("POST", f"/v1/invoices/{encoded_id}/cancel", {"reason": reason}),
         )
 
     def confirm_payment(self, invoice_id: str, currency: str, network: str) -> Invoice:
+        encoded_id = _require_id(invoice_id, "invoice_id")
         return cast(
             Invoice,
             self.client.request(
                 "POST",
-                f"/v1/invoices/{encode_path_segment(invoice_id)}/confirm-payment",
+                f"/v1/invoices/{encoded_id}/confirm-payment",
                 {"currency": currency, "network": network},
             ),
         )
 
     def simulate_payment(self, invoice_id: str, stage: str) -> Invoice:
+        encoded_id = _require_id(invoice_id, "invoice_id")
         if stage not in {"paid", "overpaid", "underpay", "cancel", "paid_late"}:
             raise ValueError("Invalid simulation stage.")
         return cast(
             Invoice,
-            self.client.request(
-                "POST", f"/v1/sandbox/invoices/{encode_path_segment(invoice_id)}/simulate-payment", {"stage": stage}
-            ),
+            self.client.request("POST", f"/v1/sandbox/invoices/{encoded_id}/simulate-payment", {"stage": stage}),
         )
 
 
@@ -353,7 +402,8 @@ class Withdrawals:
         return cast(Withdrawal, self.client.request("POST", "/v1/withdrawals", payload))
 
     def get(self, withdrawal_id: str) -> Withdrawal:
-        return cast(Withdrawal, self.client.request("GET", f"/v1/withdrawals/{encode_path_segment(withdrawal_id)}"))
+        encoded_id = _require_id(withdrawal_id, "withdrawal_id")
+        return cast(Withdrawal, self.client.request("GET", f"/v1/withdrawals/{encoded_id}"))
 
     def list(
         self,
@@ -397,20 +447,18 @@ class Withdrawals:
         yield from _iterate(self.list, max_pages, filters)
 
     def cancel(self, withdrawal_id: str, reason: str) -> Withdrawal:
+        encoded_id = _require_id(withdrawal_id, "withdrawal_id")
         _reason(reason)
         return cast(
             Withdrawal,
-            self.client.request(
-                "POST", f"/v1/withdrawals/{encode_path_segment(withdrawal_id)}/cancel", {"reason": reason}
-            ),
+            self.client.request("POST", f"/v1/withdrawals/{encoded_id}/cancel", {"reason": reason}),
         )
 
     def simulate_completion(self, withdrawal_id: str) -> Withdrawal:
+        encoded_id = _require_id(withdrawal_id, "withdrawal_id")
         return cast(
             Withdrawal,
-            self.client.request(
-                "POST", f"/v1/sandbox/withdrawals/{encode_path_segment(withdrawal_id)}/simulate-completion"
-            ),
+            self.client.request("POST", f"/v1/sandbox/withdrawals/{encoded_id}/simulate-completion"),
         )
 
 
@@ -429,16 +477,16 @@ class Refunds:
         )
 
     def get(self, refund_id: str) -> Refund:
-        return cast(Refund, self.client.request("GET", f"/v1/refunds/{encode_path_segment(refund_id)}"))
+        encoded_id = _require_id(refund_id, "refund_id")
+        return cast(Refund, self.client.request("GET", f"/v1/refunds/{encoded_id}"))
 
     def simulate(self, refund_id: str, status: str) -> Refund:
-        if not refund_id.strip() or status not in {"completed", "failed", "cancelled"}:
+        encoded_id = _require_id(refund_id, "refund_id")
+        if status not in {"completed", "failed", "cancelled"}:
             raise ValueError("A refund ID and terminal simulation status are required.")
         return cast(
             Refund,
-            self.client.request(
-                "POST", f"/v1/sandbox/refunds/{encode_path_segment(refund_id)}/simulate", {"status": status}
-            ),
+            self.client.request("POST", f"/v1/sandbox/refunds/{encoded_id}/simulate", {"status": status}),
         )
 
     def list(
@@ -504,10 +552,8 @@ class PaymentChannels:
         )
 
     def get(self, payment_channel_id: str) -> PaymentChannel:
-        return cast(
-            PaymentChannel,
-            self.client.request("GET", f"/v1/payment-channels/{encode_path_segment(payment_channel_id)}"),
-        )
+        encoded_id = _require_id(payment_channel_id, "payment_channel_id")
+        return cast(PaymentChannel, self.client.request("GET", f"/v1/payment-channels/{encoded_id}"))
 
     def list(
         self,
@@ -547,15 +593,17 @@ class PaymentChannels:
         yield from _iterate(self.list, max_pages, filters)
 
     def block(self, payment_channel_id: str) -> PaymentChannel:
+        encoded_id = _require_id(payment_channel_id, "payment_channel_id")
         return cast(
             PaymentChannel,
-            self.client.request("POST", f"/v1/payment-channels/{encode_path_segment(payment_channel_id)}/block"),
+            self.client.request("POST", f"/v1/payment-channels/{encoded_id}/block"),
         )
 
     def unblock(self, payment_channel_id: str) -> PaymentChannel:
+        encoded_id = _require_id(payment_channel_id, "payment_channel_id")
         return cast(
             PaymentChannel,
-            self.client.request("POST", f"/v1/payment-channels/{encode_path_segment(payment_channel_id)}/unblock"),
+            self.client.request("POST", f"/v1/payment-channels/{encoded_id}/unblock"),
         )
 
     def simulate_deposit(
@@ -572,6 +620,7 @@ class PaymentChannels:
         ``network`` is required. ``stage`` is omitted from the body entirely when unset, which
         the API reads as ``confirmed``; sending it empty or null is an unknown value.
         """
+        encoded_id = _require_id(payment_channel_id, "payment_channel_id")
         if stage is not None and stage not in {"confirming", "reorged", "confirmed"}:
             raise ValueError("Invalid simulation stage.")
         payload: dict[str, object] = {"amount": amount, "currency": currency, "network": network}
@@ -580,7 +629,7 @@ class PaymentChannels:
             PaymentChannelDeposit,
             self.client.request(
                 "POST",
-                f"/v1/sandbox/payment-channels/{encode_path_segment(payment_channel_id)}/simulate-deposit",
+                f"/v1/sandbox/payment-channels/{encoded_id}/simulate-deposit",
                 payload,
             ),
         )
@@ -591,10 +640,8 @@ class PaymentChannelDeposits:
         self.client = client
 
     def get(self, deposit_id: str) -> PaymentChannelDeposit:
-        return cast(
-            PaymentChannelDeposit,
-            self.client.request("GET", f"/v1/payment-channel-deposits/{encode_path_segment(deposit_id)}"),
-        )
+        encoded_id = _require_id(deposit_id, "deposit_id")
+        return cast(PaymentChannelDeposit, self.client.request("GET", f"/v1/payment-channel-deposits/{encoded_id}"))
 
     def read(
         self,
@@ -640,7 +687,8 @@ class System:
         self.client = client
 
     def time(self) -> ServerTime:
-        return cast(ServerTime, self.client.request("GET", "/v1/time"))
+        """Fetch server time anonymously (no Authorization or X-Request-Timestamp headers)."""
+        return cast(ServerTime, self.client.request("GET", "/v1/time", authenticated=False))
 
 
 class CatalogResource:
@@ -671,12 +719,16 @@ class Projects:
         self.client = client
 
     def payment_methods(self, project_id: str) -> ProjectPaymentMethods:
-        if not isinstance(project_id, str) or not project_id.strip():
-            raise ValueError("project_id must be a non-empty string.")
-        return cast(
-            ProjectPaymentMethods,
-            self.client.request("GET", f"/v1/projects/{encode_path_segment(project_id)}/payment-methods"),
-        )
+        encoded_id = _require_id(project_id, "project_id")
+        return cast(ProjectPaymentMethods, self.client.request("GET", f"/v1/projects/{encoded_id}/payment-methods"))
+
+
+def _require_id(value: str, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string.")
+    if value.strip() in {".", ".."}:
+        raise ValueError(f"{name} must not be a dot path segment.")
+    return encode_path_segment(value)
 
 
 def _optional(target: dict[str, object], key: str, value: object | None) -> None:

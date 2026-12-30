@@ -302,7 +302,12 @@ class TestPaymosWebhook(HttpCase):
         )
         mismatch = invoice | {"order": invoice["order"] | {"amount": "12.33"}}
         self.assertEqual(self._post(self._raw(mismatch)).status_code, 400)
-        self.assertEqual(self._post(self._raw(invoice | {"project_id": "prj_elsewhere"})).status_code, 401)
+        # Foreign project with valid HMAC returns 200 text/plain "" (no retry storm); bad HMAC -> 401.
+        foreign_proj_raw = self._raw(invoice | {"project_id": "prj_elsewhere"})
+        self.assertEqual(self._post(foreign_proj_raw, signature="t=1,v1=bad").status_code, 401)
+        foreign_proj_resp = self._post(foreign_proj_raw)
+        self.assertEqual(foreign_proj_resp.status_code, 200)
+        self.assertEqual(foreign_proj_resp.text, "")
         self.assertEqual(self._post(self._raw(invoice | {"is_test": False})).status_code, 401)
         self.factory.assert_not_called()
         self.assertFalse(self._queue(tx))
@@ -501,13 +506,48 @@ class TestPaymosWebhook(HttpCase):
     def test_withdrawal_is_not_an_invoice_projection(self):
         _order, tx, attempt = self._attempt()
         attempt.invoice_id = _INVOICE_ID
+        # Non-refund merchant payout (type != "refund", no invoice_id) returns 200 text/plain "" on valid HMAC, 401 on bad HMAC.
+        payout_raw = self._raw({
+            "project_id": _PROJECT, "is_test": True,
+            "withdrawal_id": "wdr_payoutfixture", "type": "payout", "status": "completed",
+        }, "evt_payout", "withdrawal.completed")
+        self.assertEqual(self._post(payout_raw, signature="t=1,v1=bad").status_code, 401)
+        payout_resp = self._post(payout_raw)
+        self.assertEqual(payout_resp.status_code, 200)
+        self.assertEqual(payout_resp.text, "")
+        self.factory.assert_not_called()
+        self.assertFalse(self._queue(tx))
+
+        # Refund withdrawal (type == "refund") with incomplete payload does not project as invoice.
         raw = self._raw({
             "invoice_id": _INVOICE_ID, "project_id": _PROJECT, "is_test": True,
-            "withdrawal_id": "wdr_refundfixture", "status": "completed",
+            "withdrawal_id": "wdr_refundfixture", "type": "refund", "status": "completed",
         }, "evt_withdrawal", "withdrawal.completed")
         self.assertEqual(self._post(raw).status_code, 503)
         self.factory.assert_not_called()
         self.assertFalse(self._queue(tx))
+
+    def test_non_transient_4xx_returns_200_manual_review_while_transient_returns_503(self):
+        _order, tx, attempt = self._attempt()
+        invoice = self._invoice(attempt)
+        vendor = sdk._vendor()
+
+        self.client.invoices.get.side_effect = vendor.NotFoundError(404, json.dumps({
+            "type": "about:blank", "title": "Not Found", "status": 404, "detail": "", "code": "invoice_not_found",
+        }))
+        raw_404 = self._raw(invoice, "evt_odoo_404")
+        resp_404 = self._post(raw_404)
+        self.assertEqual(resp_404.status_code, 200)
+        self.assertEqual(resp_404.text, "")
+        self.assertEqual((attempt.disposition, attempt.review_reason), ("review", "api_error_404"))
+        self.assertFalse(self._queue(tx))
+        self.assertTrue(self.env["paymos.event"].sudo().search([("event_id", "=", "evt_odoo_404"), ("consumed", "=", True)]))
+
+        self.client.invoices.get.side_effect = vendor.RateLimitError(429, json.dumps({
+            "type": "about:blank", "title": "Too Many Requests", "status": 429, "detail": "", "code": "rate_limited",
+        }))
+        self.assertEqual(self._post(self._raw(invoice, "evt_odoo_429")).status_code, 503)
+        self.assertFalse(self.env["paymos.event"].sudo().search([("event_id", "=", "evt_odoo_429")]))
 
     def test_refund_external_order_id_utf16_boundary(self):
         valid_refs = {

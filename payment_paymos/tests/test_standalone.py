@@ -106,6 +106,16 @@ class _RecordSet:
     def filtered(self, predicate):
         return _RecordSet([item for item in self._records if predicate(item)])
 
+    def __or__(self, other):
+        items = list(self._records)
+        other_items = other._records if isinstance(other, _RecordSet) else [other]
+        seen = {item.id for item in items}
+        for item in other_items:
+            if item.id not in seen:
+                items.append(item)
+                seen.add(item.id)
+        return _RecordSet(items)
+
     def exists(self):
         return self
 
@@ -242,6 +252,11 @@ class _ModelTable(_RecordSet):
                         break
                 elif operator == "not in":
                     if actual_val in expected:
+                        ok = False
+                        break
+                elif operator == ">":
+                    expected_val = getattr(expected, "id", expected)
+                    if actual_val is None or actual_val <= expected_val:
                         ok = False
                         break
                 else:
@@ -1074,6 +1089,237 @@ class CheckoutWebhookRefundStandaloneTests(unittest.TestCase):
         self.assertEqual((live_attempt.disposition, live_attempt.review_reason), ("review", "environment_mismatch"))
         self.assertEqual(tx2.state, "pending")
         self.assertEqual(order2.state, "draft")
+
+    def test_b9_11_stranded_markers_keyset_pagination_past_blocked_head(self):
+        env, provider, sbx_conn, _order, tx = self._build_env()
+        tx._paymos_mark_checkout_pending()
+
+        blocked_attempt = self.payment.prepare_attempt(tx)
+        blocked_attempt.invoice_id = "inv_blocked_head"
+        blocked_attempt.disposition = "review"
+        blocked_attempt.review_reason = "environment_mismatch"
+
+        requeueable_attempt = env["paymos.attempt"].create({
+            "company_id": tx.company_id.id, "provider_id": provider.id,
+            "connection_id": sbx_conn.id, "sale_order_id": _order.id,
+            "transaction_id": tx.id, "project_id": "prj_unit", "environment": "sandbox",
+            "generation": 1, "external_order_id": "odoo_req_tail", "invoice_id": "inv_req_tail",
+            "disposition": "open", "amount": "12.34", "currency": "EUR",
+        })
+
+        # Create 40 blocked markers (> 32 batch size) at the head of paymos.event
+        for idx in range(40):
+            env["paymos.event"].create({
+                "company_id": tx.company_id.id, "provider_id": provider.id,
+                "connection_id": sbx_conn.id, "attempt_id": blocked_attempt.id, "transaction_id": tx.id,
+                "project_id": "prj_unit", "environment": "sandbox", "generation": 1,
+                "event_id": f"evt_blocked_{idx}", "raw_sha256": f"{idx:064x}", "kind": "invoice",
+                "refund_operation_id": 0, "invoice_id": "inv_blocked_head",
+                "external_order_id": blocked_attempt.external_order_id, "provider_reference": "inv_blocked_head",
+                "provider_status": "paid", "target_state": "done", "amount": "12.34", "currency": "EUR",
+                "consumed": False,
+            })
+
+        # Append 5 requeueable markers past the 40 blocked markers
+        expected_ids = []
+        for idx in range(5):
+            m = env["paymos.event"].create({
+                "company_id": tx.company_id.id, "provider_id": provider.id,
+                "connection_id": sbx_conn.id, "attempt_id": requeueable_attempt.id, "transaction_id": tx.id,
+                "project_id": "prj_unit", "environment": "sandbox", "generation": 1,
+                "event_id": f"evt_tail_ok_{idx}", "raw_sha256": f"{100 + idx:064x}", "kind": "invoice",
+                "refund_operation_id": 0, "invoice_id": "inv_req_tail",
+                "external_order_id": "odoo_req_tail", "provider_reference": "inv_req_tail",
+                "provider_status": "paid", "target_state": "done", "amount": "12.34", "currency": "EUR",
+                "consumed": False,
+            })
+            expected_ids.append(m.id)
+
+        with (
+            patch.object(self.payment, "_has_native_queue", return_value=False),
+            patch.object(self.payment, "_errored_queue_count", return_value=0),
+        ):
+            found = self.payment.stranded_markers(env, limit=8)
+            self.assertEqual([m.id for m in found], expected_ids)
+
+            found_capped = self.payment.stranded_markers(env, limit=3)
+            self.assertEqual([m.id for m in found_capped], expected_ids[:3])
+
+            found_zero = self.payment.stranded_markers(env, limit=0)
+            self.assertEqual(len(found_zero), 0)
+
+    def test_r10_a4_06_non_refund_payout_foreign_project_and_non_transient_4xx_webhooks(self):
+        env, _provider, _conn, _order, tx = self._build_env()
+        attempt = self.payment.prepare_attempt(tx)
+        tx._attempt = attempt
+        tx._paymos_mark_checkout_pending()
+        attempt.invoice_id = "inv_r10_odoo_1"
+        attempt.disposition = "open"
+
+        client = SimpleNamespace(invoices=Mock(), refunds=Mock())
+        client.refunds.list.return_value = {"items": [], "next_cursor": None}
+        fake_vendor = SimpleNamespace(ApiError=_FakeApiError, PaymosError=_FakeApiError)
+
+        with (
+            patch.object(self.sdk, "_vendor", return_value=fake_vendor),
+            patch.object(self.sdk, "make_client", return_value=client),
+            patch.object(self.sdk, "webhook_verifier", side_effect=lambda c: _HmacVerifier(c.webhook_secret)),
+        ):
+            # 1. Non-refund merchant payout withdrawal.* (no invoice_id, type != "refund"):
+            #    forged HMAC -> 401; valid HMAC -> 200 (ignored_non_refund_payout), 0 API calls.
+            payout_raw = json.dumps({
+                "event_id": "evt_r10_payout_1",
+                "event_type": "withdrawal.completed",
+                "version": 1,
+                "occurred_at": 1700001000,
+                "data": {
+                    "withdrawal_id": "wdr_merchant_payout_1",
+                    "type": "payout",
+                    "project_id": "prj_unit",
+                    "is_test": True,
+                    "status": "completed",
+                },
+            }).encode("utf-8")
+            with self.assertRaises(self.payment.WebhookError) as payout_bad:
+                self.payment.handle_webhook(env, payout_raw, "t=1,v1=bad")
+            self.assertEqual(payout_bad.exception.status, 401)
+            self.assertEqual(
+                self.payment.handle_webhook(env, payout_raw, self._sign(payout_raw)),
+                "ignored_non_refund_payout",
+            )
+            client.invoices.get.assert_not_called()
+
+            # 2. Foreign-project invoice.* and withdrawal.* refund with valid HMAC -> 200 (ignored_foreign),
+            #    0 API calls; forged HMAC -> 401; cross-env is_test=False with sandbox secret -> 401.
+            foreign_inv_raw = json.dumps({
+                "event_id": "evt_r10_foreign_proj_inv",
+                "event_type": "invoice.paid",
+                "version": 1,
+                "occurred_at": 1700001001,
+                "data": {
+                    "invoice_id": "inv_other_proj_1",
+                    "project_id": "prj_elsewhere",
+                    "is_test": True,
+                    "status": "paid",
+                    "is_final": True,
+                    "order": {"external_id": "other_order_1", "amount": "25.00", "currency": "EUR"},
+                },
+            }).encode("utf-8")
+            with self.assertRaises(self.payment.WebhookError) as foreign_bad:
+                self.payment.handle_webhook(env, foreign_inv_raw, "t=1,v1=bad")
+            self.assertEqual(foreign_bad.exception.status, 401)
+            self.assertEqual(
+                self.payment.handle_webhook(env, foreign_inv_raw, self._sign(foreign_inv_raw)),
+                "ignored_foreign",
+            )
+
+            foreign_wdr_raw = json.dumps({
+                "event_id": "evt_r10_foreign_proj_wdr",
+                "event_type": "withdrawal.completed",
+                "version": 1,
+                "occurred_at": 1700001002,
+                "data": {
+                    "withdrawal_id": "wdr_other_proj_1",
+                    "invoice_id": "inv_other_proj_1",
+                    "project_id": "prj_elsewhere",
+                    "type": "refund",
+                    "mode": "full",
+                    "is_test": True,
+                    "status": "completed",
+                },
+            }).encode("utf-8")
+            self.assertEqual(
+                self.payment.handle_webhook(env, foreign_wdr_raw, self._sign(foreign_wdr_raw)),
+                "ignored_foreign",
+            )
+
+            wrong_env_raw = json.dumps({
+                "event_id": "evt_r10_wrong_env",
+                "event_type": "invoice.paid",
+                "version": 1,
+                "occurred_at": 1700001003,
+                "data": {
+                    "invoice_id": "inv_other_proj_2",
+                    "project_id": "prj_elsewhere",
+                    "is_test": False,
+                    "status": "paid",
+                    "is_final": True,
+                    "order": {"external_id": "other_order_2", "amount": "25.00", "currency": "EUR"},
+                },
+            }).encode("utf-8")
+            with self.assertRaises(self.payment.WebhookError) as wrong_env_err:
+                self.payment.handle_webhook(env, wrong_env_raw, self._sign(wrong_env_raw))
+            self.assertEqual(wrong_env_err.exception.status, 401)
+            client.invoices.get.assert_not_called()
+
+            # 3. Non-transient 4xx PaymosError (400, 403, 404, 410, 422) -> 200 manual_review + dedup commit.
+            for status_code in (400, 403, 404, 410, 422):
+                ev_id = f"evt_r10_4xx_{status_code}"
+                raw_4xx = json.dumps({
+                    "event_id": ev_id,
+                    "event_type": "invoice.paid",
+                    "version": 1,
+                    "occurred_at": 1700001010 + status_code,
+                    "data": {
+                        "invoice_id": "inv_r10_odoo_1",
+                        "project_id": "prj_unit",
+                        "is_test": True,
+                        "status": "paid",
+                        "is_final": True,
+                        "order": {"external_id": attempt.external_order_id, "amount": "12.34", "currency": "EUR"},
+                    },
+                }).encode("utf-8")
+                client.invoices.get.side_effect = _FakeApiError(status_code, "not_found")
+                self.assertEqual(
+                    self.payment.handle_webhook(env, raw_4xx, self._sign(raw_4xx)),
+                    "manual_review",
+                )
+                self.assertEqual(attempt.disposition, "review")
+                self.assertEqual(attempt.review_reason, f"api_error_{status_code}")
+                marker = env["paymos.event"].search([("event_id", "=", ev_id)], limit=1)
+                self.assertTrue(bool(marker) and marker.consumed)
+
+                # Exact replay hits committed dedup marker with 0 extra API calls.
+                calls_before = client.invoices.get.call_count
+                self.assertEqual(
+                    self.payment.handle_webhook(env, raw_4xx, self._sign(raw_4xx)),
+                    "duplicate",
+                )
+                self.assertEqual(client.invoices.get.call_count, calls_before)
+
+            # 4. Transient 408 / 429 / 500 / 503 and transport errors MUST still raise WebhookError(503)
+            #    without committing a dedup marker.
+            attempt.disposition = "open"
+            attempt.review_reason = False
+            for idx, err in enumerate((
+                _FakeApiError(408, "timeout"),
+                _FakeApiError(429, "rate_limited"),
+                _FakeApiError(500, "internal_error"),
+                _FakeApiError(503, "unavailable"),
+                self.sdk.PaymosTransportError("connection reset"),
+            )):
+                ev_id = f"evt_r10_transient_{idx}"
+                raw_tr = json.dumps({
+                    "event_id": ev_id,
+                    "event_type": "invoice.paid",
+                    "version": 1,
+                    "occurred_at": 1700002000 + idx,
+                    "data": {
+                        "invoice_id": "inv_r10_odoo_1",
+                        "project_id": "prj_unit",
+                        "is_test": True,
+                        "status": "paid",
+                        "is_final": True,
+                        "order": {"external_id": attempt.external_order_id, "amount": "12.34", "currency": "EUR"},
+                    },
+                }).encode("utf-8")
+                client.invoices.get.side_effect = err
+                with self.assertRaises(self.payment.WebhookError) as tr_err:
+                    self.payment.handle_webhook(env, raw_tr, self._sign(raw_tr))
+                self.assertEqual(tr_err.exception.status, 503)
+                self.assertFalse(env["paymos.event"].search([("event_id", "=", ev_id)], limit=1))
+
+            self.assertEqual(tx.queued_payloads, [])
 
 
 class ConnectJsAndStaticContractTests(unittest.TestCase):

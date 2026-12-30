@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [1.2.13] - 2026-12-30
+
+- fix(plugins,sdks): harden webhook env parity, retry storms, SSRF, redirects & release scripts (Waves 3-10)
+- chore: bundle Paymos Python SDK v1.8.1
+- chore: rebuild canonical CMS package
+
 ## [1.2.12] - 2026-12-28
 
 - security(plugins): enforce active-environment isolation and strict boolean is_test across 26 packages

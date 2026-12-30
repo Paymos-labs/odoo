@@ -78,6 +78,9 @@ class PaymosController(http.Controller):
             return self._paymos_response(400, "")
         signature = incoming.headers.get("X-Webhook-Signature", "")
         try:
+            # Verified non-refund payouts, foreign-project events, duplicates, and
+            # permanent-4xx manual-review outcomes all return normally and map to
+            # the existing 200 text/plain empty-body contract (no retry storm).
             payment.handle_webhook(request.env, raw, signature)
         except payment.WebhookError as error:
             return self._paymos_response(error.status, "")

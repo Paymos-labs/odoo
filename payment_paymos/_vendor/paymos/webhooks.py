@@ -35,7 +35,10 @@ class WebhookVerifier:
         expected = hmac.new(
             self.secret.encode("utf-8"), str(timestamp).encode("ascii") + b"." + body, hashlib.sha256
         ).hexdigest()
-        if not any(len(value) == 64 and hmac.compare_digest(expected, value.lower()) for value in signatures):
+        if not any(
+            len(value) == 64 and value.isascii() and hmac.compare_digest(expected, value.lower())
+            for value in signatures
+        ):
             raise SignatureMismatchError("Webhook signature does not match payload.")
 
     def construct_event(self, signature_header: str, raw_body: str | bytes, now: int | None = None) -> WebhookEvent:
@@ -48,10 +51,12 @@ class WebhookVerifier:
 
     @staticmethod
     def _parse_header(header: str) -> tuple[int, list[str]]:
+        if not isinstance(header, str):
+            raise SignatureMismatchError("Webhook signature header is missing or malformed.")
         timestamp: int | None = None
         timestamp_count = 0
         signatures: list[str] = []
-        for part in str(header).split(","):
+        for part in header.split(","):
             key, separator, value = part.strip().partition("=")
             if separator and key == "t":
                 if not value.isascii() or not value.isdigit():
